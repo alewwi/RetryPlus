@@ -1,8 +1,8 @@
-// Run: node --test tests/
+// Run: node --test tests/fetch.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createRetryFetch } from '../src/retry-fetch.js';
-import { computeDelay, judgeJson, classifyHttpError, StreamWatcher, isGenerationUrl, parseRetryAfter, parseCustomPhrases, classifyErrorText } from '../src/core.js';
+import { createRetryFetch, attemptsFor, UNLIMITED_MIN_DELAY_MS, OPAQUE_MAX_RETRIES } from '../src/retry-fetch.js';
+import { computeDelay, judgeJson, classifyHttpError, StreamWatcher, isGenerationUrl, parseRetryAfter, parseCustomPhrases, classifyErrorText, inspectPayload } from '../src/core.js';
 
 const GEN = '/api/backends/chat-completions/generate';
 const enc = new TextEncoder();
@@ -62,7 +62,7 @@ function fakeServer(replies) {
     return { fetchFn, calls };
 }
 
-function setup(replies, settings = {}) {
+function setup(replies, settings = {}, extra = {}) {
     const server = fakeServer(replies);
     const log = [];
     const s = { ...base, ...settings };
@@ -70,7 +70,7 @@ function setup(replies, settings = {}) {
     for (const name of ['onAttempt', 'onRetry', 'onRecovered', 'onGiveUp', 'onCut', 'onPass', 'onStreamDone', 'onAbort']) {
         events[name] = (job, info) => log.push({ name, kind: info?.kind, attempt: job.attempt });
     }
-    const f = createRetryFetch(server.fetchFn, { getSettings: () => s, events });
+    const f = createRetryFetch(server.fetchFn, { getSettings: () => s, events, ...extra });
     return { f, calls: server.calls, log, s };
 }
 
@@ -477,4 +477,162 @@ test('StreamWatcher handles events split across chunks and CRLF', () => {
     assert.equal(w.contentChars, 6);
     assert.ok(w.done);
     assert.equal(w.verdict(true).kind, 'ok');
+});
+
+test('attempts: up to 30 retries, 0 means no limit', () => {
+    assert.equal(attemptsFor(3), 4);
+    assert.equal(attemptsFor(30), 31);
+    assert.equal(attemptsFor(999), 31);
+    assert.equal(attemptsFor(0), Infinity);
+});
+
+test('no limit: keeps going past 30 tries until success, with a minimum pause', async () => {
+    const replies = Array.from({ length: 35 }, () => 'NETWORK');
+    replies.push(json({ choices: [{ message: { content: 'Наконец-то ответ.' }, finish_reason: 'stop' }] }));
+    const server = fakeServer(replies);
+    const waits = [];
+    const f = createRetryFetch(server.fetchFn, {
+        getSettings: () => ({ ...base, retries: 0 }),
+        events: { onRetry: (job, r, wait) => { waits.push(wait); assert.equal(job.maxAttempts, Infinity); } },
+    });
+    // Shrink only the 1 s pauses so the test runs fast; the pause values themselves are checked below.
+    const realSet = globalThis.setTimeout;
+    globalThis.setTimeout = (fn, ms, ...a) => realSet(fn, ms === UNLIMITED_MIN_DELAY_MS ? 0 : ms, ...a);
+    try {
+        const res = await f(GEN, req());
+        assert.equal(res.status, 200);
+    } finally {
+        globalThis.setTimeout = realSet;
+    }
+    assert.equal(server.calls.length, 36);
+    assert.ok(waits.every(w => w >= UNLIMITED_MIN_DELAY_MS), 'never hammers the API with zero pause');
+});
+
+test('no limit: the indicator button stops it', async () => {
+    const server = fakeServer(['NETWORK']);
+    let n = 0;
+    const f = createRetryFetch(server.fetchFn, {
+        getSettings: () => ({ ...base, retries: 0 }),
+        events: { onRetry: (job) => { if (++n === 3) job.cancel(); } },
+    });
+    await assert.rejects(() => f(GEN, req()), /Failed to fetch/);
+    assert.equal(server.calls.length, 3);
+});
+
+test('non-stream OpenAI-compatible errors: Tavern sends 200 with only the status text', async () => {
+    const st = (message, quota = false) => ({ error: { message }, quota_error: quota });
+    assert.equal(judgeJson(st('Internal Server Error')).kind, 'server');
+    assert.equal(judgeJson(st('Bad Gateway')).kind, 'server');
+    assert.equal(judgeJson(st('A Timeout Occurred')).kind, 'server');
+    assert.equal(judgeJson(st('Unknown error occurred')).kind, 'server');
+    assert.equal(judgeJson(st('Too Many Requests')).kind, 'rate');
+    assert.equal(judgeJson(st('Too Many Requests', true)).kind, 'fatal', 'OpenAI insufficient_quota');
+    assert.equal(judgeJson(st('Bad Request')).kind, 'fatal');
+    assert.equal(judgeJson(st('Forbidden')).kind, 'fatal');
+    assert.equal(judgeJson(st('Not Found')).kind, 'fatal');
+    assert.equal(judgeJson(st('Unauthorized')).kind, 'fatal');
+
+    const { f, calls } = setup([json(st('Internal Server Error')), json({ choices: [{ message: { content: 'Со второй попытки.' }, finish_reason: 'stop' }] })]);
+    const res = await f(GEN, req());
+    assert.equal(calls.length, 2);
+    assert.equal((await res.json()).choices[0].message.content, 'Со второй попытки.');
+});
+
+/* ---------- found in the full review ---------- */
+
+test('500 wrapping a provider error: the inner code decides (Gemini, Mistral)', () => {
+    const gem = (code, message, status) => JSON.stringify({ error: { code, message, status } });
+    assert.equal(classifyHttpError(500, gem(400, 'API key not valid. Please pass a valid API key.', 'INVALID_ARGUMENT')), 'fatal');
+    assert.equal(classifyHttpError(500, gem(403, 'Permission denied', 'PERMISSION_DENIED')), 'fatal');
+    assert.equal(classifyHttpError(500, gem(429, 'Resource has been exhausted', 'RESOURCE_EXHAUSTED')), 'rate');
+    assert.equal(classifyHttpError(500, gem(503, 'The model is overloaded.', 'UNAVAILABLE')), 'server');
+    assert.equal(classifyHttpError(500, gem(500, 'Internal error', 'INTERNAL')), 'server');
+    assert.equal(classifyHttpError(500, '{"error":true}'), 'server', 'no cause: a few tries');
+});
+
+test('error with no cause: a couple of retries, even with no limit', async () => {
+    const bare = () => new Response('{"error":true}', { status: 500, headers: { 'content-type': 'application/json' } });
+    const { f, calls, log } = setup([bare], { retries: 0 });
+    const res = await f(GEN, req());
+    assert.equal(res.status, 500);
+    assert.equal(calls.length, 1 + OPAQUE_MAX_RETRIES);
+    assert.ok(log.some(e => e.name === 'onGiveUp'));
+
+    const unknown = json({ error: { message: 'Unknown error occurred' } });
+    const two = setup([unknown], { retries: 10 });
+    await two.f(GEN, req());
+    assert.equal(two.calls.length, 1 + OPAQUE_MAX_RETRIES);
+});
+
+test('text completions: Tavern error shape keeps the provider text', async () => {
+    const tc = (status, response) => ({ error: true, status, response });
+    assert.equal(judgeJson(tc('ECONNREFUSED', 'connect ECONNREFUSED 127.0.0.1:5000')).kind, 'server');
+    assert.equal(judgeJson(tc(403, '{"error":{"message":"All available accounts exhausted"}}')).kind, 'rate');
+    assert.equal(judgeJson(tc(401, '{"error":{"message":"Invalid API key"}}')).kind, 'fatal');
+    assert.equal(judgeJson(tc(503, 'Service Unavailable')).kind, 'server');
+    assert.match(inspectPayload(tc(403, '{"error":{"message":"All available accounts exhausted"}}')).error, /accounts exhausted/);
+
+    const { f, calls } = setup([json(tc('ECONNREFUSED', 'connect ECONNREFUSED')), json({ choices: [{ text: 'Backend is back, the story goes on.' }] })]);
+    const res = await f('/api/backends/text-completions/generate', req());
+    assert.equal(calls.length, 2);
+    assert.equal((await res.json()).choices[0].text, 'Backend is back, the story goes on.');
+});
+
+test('text completions: thoughts on the choice count as thinking, not silence', () => {
+    const w = new StreamWatcher();
+    w.feed(sseLine({ choices: [{ index: 0, text: '', reasoning: 'Let me think about the scene...' }] }));
+    assert.equal(w.hasReasoning, true);
+    assert.equal(w.hasContent, false);
+    const w2 = new StreamWatcher();
+    w2.feed(sseLine({ choices: [{ index: 0, text: '', thinking: 'hmm' }] }));
+    assert.equal(w2.hasReasoning, true);
+});
+
+test('custom phrase split into tokens is still caught', () => {
+    const phrases = parseCustomPhrases('I cannot continue');
+    const w = new StreamWatcher({ phrases });
+    for (const t of ['I', ' cannot', ' continue', ' this story.']) w.feed(sseLine(delta(t)));
+    assert.ok(w.custom, 'phrase across three tokens');
+    const ok = new StreamWatcher({ phrases });
+    for (const t of ['I', ' can', ' continue.']) ok.feed(sseLine(delta(t)));
+    assert.equal(ok.custom, null);
+});
+
+test('slow reader (smooth streaming) is not a stall', async () => {
+    const steps = [sseLine(delta('One. ')), sseLine(delta('Two. ')), sseLine(delta('Three. ')), sseLine(delta('', 'stop')), sseLine('[DONE]')];
+    const { f, log } = setup([stream(steps)], { stallTimeoutSec: 0.3 });
+    const res = await f(GEN, req({ stream: true }));
+    const reader = res.body.getReader();
+    let text = '';
+    const dec = new TextDecoder();
+    while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        text += dec.decode(value);
+        await new Promise(r => setTimeout(r, 500)); // the page takes its time, the network is fine
+    }
+    assert.match(text, /Three/);
+    assert.ok(!log.some(e => e.name === 'onCut'), 'no false cut');
+    assert.ok(log.some(e => e.name === 'onStreamDone'));
+});
+
+test('a real stall is still caught while we wait on the network', async () => {
+    const { f, log } = setup([stream([sseLine(delta('Начало ответа. ')), 'HANG'])], { stallTimeoutSec: 0.3 });
+    const res = await f(GEN, req({ stream: true }));
+    await res.text();
+    assert.ok(log.some(e => e.name === 'onCut' && e.kind === 'stall'));
+});
+
+test('no "type" in the body: the request takes the kind of Tavern\'s own generation', async () => {
+    // The job reaches the page through onCut: break a stream and look at it.
+    const jobs = [];
+    const brk = (gen) => createRetryFetch(fakeServer([stream([sseLine(delta('Half a reply')), 'ERROR'])]).fetchFn, {
+        getSettings: () => base, events: { onCut: (job) => jobs.push(job) }, currentGeneration: () => gen,
+    });
+    const body = { method: 'POST', body: JSON.stringify({ stream: true, prompt: 'x' }) };
+    for (const gen of [null, 'impersonate', 'normal', undefined]) {
+        const res = await brk(gen)('/api/backends/text-completions/generate', body);
+        await res.text();
+    }
+    assert.deepEqual(jobs.map(j => [j.type, j.quiet]), [['normal', true], ['impersonate', false], ['normal', false], ['normal', false]]);
 });

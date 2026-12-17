@@ -16,6 +16,7 @@ const STRINGS = {
 
         attempts: 'Attempts',
         attemptsHint: 'extra tries after the first',
+        attemptsHintZero: 'no limit: until you press Stop',
         pause: 'Pause',
         sec: 's',
         backoff: 'Wait a little longer each time',
@@ -34,7 +35,9 @@ const STRINGS = {
         cutSwipe: 'New swipe',
         cutContinue: 'Continue',
         cutNotify: 'Just tell me',
-        cutHint: 'The broken part stays in the swipes, nothing is lost.',
+        cutHintSwipe: 'A new swipe is made by itself. The broken part stays in the swipes, nothing is lost.',
+        cutHintContinue: 'The model picks up the broken reply where it stopped.',
+        cutHintNotify: 'The reply stays as it is. Retry Plus only tells you it broke off and offers a swipe or Continue.',
 
         more: 'Fine tuning',
         startTimeout: 'Wait for the reply to start',
@@ -54,6 +57,7 @@ const STRINGS = {
 
         // indicator
         iRetry: '{0} · attempt {1} of {2}',
+        iRetryNoLimit: '{0} · attempt {1}',
         iIn: 'in {0} s',
         iNow: 'trying…',
         iStop: 'Stop',
@@ -63,6 +67,8 @@ const STRINGS = {
         iCutSwipe: 'New swipe in {0} s',
         iCutContinue: 'Continuing in {0} s',
         iCancel: 'Cancel',
+        stepLess: 'Less',
+        stepMore: 'More',
         iDoSwipe: 'New swipe',
         iDoContinue: 'Continue',
         iCutLimit: 'Too many breaks in a row, auto-repair paused.',
@@ -105,6 +111,7 @@ const STRINGS = {
 
         attempts: 'Попытки',
         attemptsHint: 'сколько раз повторить после первой',
+        attemptsHintZero: 'без ограничения: пока не нажмёте «Хватит» или «Стоп»',
         pause: 'Пауза',
         sec: 'с',
         backoff: 'С каждым разом ждать чуть дольше',
@@ -123,7 +130,9 @@ const STRINGS = {
         cutSwipe: 'Новый свайп',
         cutContinue: 'Продолжить',
         cutNotify: 'Только сказать',
-        cutHint: 'Оборванный кусок остаётся в свайпах, ничего не теряется.',
+        cutHintSwipe: 'Новый свайп появится сам. Оборванный кусок остаётся в свайпах, ничего не теряется.',
+        cutHintContinue: 'Модель допишет оборванный ответ с того места, где он прервался.',
+        cutHintNotify: 'Ответ останется как есть. «Повтор+» только скажет, что он оборвался, и предложит свайп или «Продолжить».',
 
         more: 'Тонкая настройка',
         startTimeout: 'Ждать начала ответа',
@@ -142,6 +151,7 @@ const STRINGS = {
         debug: 'Подробный журнал в консоли (F12)',
 
         iRetry: '{0} · попытка {1} из {2}',
+        iRetryNoLimit: '{0} · попытка {1}',
         iIn: 'через {0} с',
         iNow: 'пробую…',
         iStop: 'Хватит',
@@ -151,6 +161,8 @@ const STRINGS = {
         iCutSwipe: 'Новый свайп через {0} с',
         iCutContinue: 'Продолжу через {0} с',
         iCancel: 'Отмена',
+        stepLess: 'Меньше',
+        stepMore: 'Больше',
         iDoSwipe: 'Новый свайп',
         iDoContinue: 'Продолжить',
         iCutLimit: 'Слишком много обрывов подряд, автопочинка на паузе.',

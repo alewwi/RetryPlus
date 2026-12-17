@@ -381,6 +381,16 @@ p.rp-sub {
     color: var(--rp-muted);
 }
 
+/* 0 attempts = no limit: the number turns accent and gets an infinity mark. */
+.rp-stepper.is-unlimited .rp-stepper__val {
+    color: var(--rp-accent);
+}
+
+.rp-stepper.is-unlimited .rp-stepper__val span::after {
+    content: '\00a0∞';
+    font-weight: 400;
+}
+
 .rp-stepper__val.is-bump span {
     display: inline-block;
     animation: rp-bump 260ms var(--rp-ease);

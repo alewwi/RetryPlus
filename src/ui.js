@@ -131,9 +131,9 @@ function switchRow(id, checked, label, hint = '', icon = '') {
 function stepper(id, value, min, max, step, unit, label) {
     return `
     <div class="rp-stepper" data-key="${id}" data-min="${min}" data-max="${max}" data-step="${step}" role="group" aria-label="${esc(label)}">
-        <button type="button" class="rp-stepper__btn" data-dir="-1" aria-label="−"><i class="fa-solid fa-minus" aria-hidden="true"></i></button>
+        <button type="button" class="rp-stepper__btn" data-dir="-1" aria-label="${esc(tr('stepLess'))}: ${esc(label)}"><i class="fa-solid fa-minus" aria-hidden="true"></i></button>
         <output class="rp-stepper__val" aria-live="polite"><span>${value}</span>${unit ? `<small>${esc(unit)}</small>` : ''}</output>
-        <button type="button" class="rp-stepper__btn" data-dir="1" aria-label="+"><i class="fa-solid fa-plus" aria-hidden="true"></i></button>
+        <button type="button" class="rp-stepper__btn" data-dir="1" aria-label="${esc(tr('stepMore'))}: ${esc(label)}"><i class="fa-solid fa-plus" aria-hidden="true"></i></button>
     </div>`;
 }
 
@@ -184,8 +184,8 @@ export function renderPanel(container, { settings, save, journal, onCutChoice, c
             <section class="rp-group rp-tries">
                 <div class="rp-tries__cell">
                     <span class="rp-label">${esc(tr('attempts'))}</span>
-                    ${stepper('retries', s.retries, 0, 10, 1, '', tr('attempts'))}
-                    <span class="rp-sub">${esc(tr('attemptsHint'))}</span>
+                    ${stepper('retries', s.retries, 0, 30, 1, '', tr('attempts'))}
+                    <span class="rp-sub" data-hint="retries"></span>
                 </div>
                 <div class="rp-tries__cell">
                     <span class="rp-label">${esc(tr('pause'))}</span>
@@ -213,7 +213,7 @@ export function renderPanel(container, { settings, save, journal, onCutChoice, c
                         <span><i class="fa-solid ${v === 'swipe' ? 'fa-shuffle' : v === 'continue' ? 'fa-forward' : 'fa-bell'}" aria-hidden="true"></i>${esc(tr(v === 'swipe' ? 'cutSwipe' : v === 'continue' ? 'cutContinue' : 'cutNotify'))}</span>
                     </label>`).join('')}
                 </div>
-                <p class="rp-sub">${esc(tr('cutHint'))}</p>
+                <p class="rp-sub" data-hint="cut" aria-live="polite"></p>
             </section>
 
             <details class="rp-more">
@@ -247,9 +247,16 @@ export function renderPanel(container, { settings, save, journal, onCutChoice, c
     </div>`;
     container.append(root);
 
+    const painters = [];
     const refreshHints = () => {
+        painters.forEach(p => p());
         const hint = root.querySelector('[data-hint="retryStall"]');
         if (hint) hint.textContent = tr('kStallHint', s.startTimeoutSec || '∞', s.stallTimeoutSec || '∞');
+        const cutKey = { swipe: 'cutHintSwipe', continue: 'cutHintContinue', notify: 'cutHintNotify' }[s.cutAction] || 'cutHintSwipe';
+        root.querySelector('[data-hint="cut"]').textContent = tr(cutKey);
+        const unlimited = Number(s.retries) === 0;
+        root.querySelector('[data-hint="retries"]').textContent = tr(unlimited ? 'attemptsHintZero' : 'attemptsHint');
+        root.querySelector('.rp-stepper[data-key="retries"]').classList.toggle('is-unlimited', unlimited);
         root.querySelector('.rp-hero').classList.toggle('is-off', !s.enabled);
         root.querySelector('.rp-short').hidden = !s.checkShort;
         root.querySelector('.rp-body').classList.toggle('is-off', !s.enabled);
@@ -291,6 +298,7 @@ export function renderPanel(container, { settings, save, journal, onCutChoice, c
             btns[0].disabled = s[key] <= min;
             btns[1].disabled = s[key] >= max;
         };
+        painters.push(paint);
         paint();
         box.addEventListener('click', (ev) => {
             const b = ev.target.closest('.rp-stepper__btn');
@@ -303,6 +311,7 @@ export function renderPanel(container, { settings, save, journal, onCutChoice, c
             void out.parentElement.offsetWidth;
             out.parentElement.classList.add('is-bump');
             save();
+            refreshHints();
         });
     });
 
@@ -382,9 +391,11 @@ export class Indicator {
      * @param {(left:number)=>string} [o.subFn] live subtitle while counting down
      * @param {{label:string, fn:()=>void, primary?:boolean}[]} [o.actions]
      * @param {number} [o.hideAfter]
+     * @param {boolean} [o.force] show even when the indicator is switched off (endless retries need a way out)
      */
     show(o) {
-        if (this.getSettings().showIndicator === false) return;
+        // Switched off: still take down a forced message that is on screen, so no stale "Stop" stays behind.
+        if (this.getSettings().showIndicator === false && !o.force) { this.hide(); return; }
         const el = this.ensure();
         this.clearTimers();
         this.place();
@@ -416,7 +427,9 @@ export class Indicator {
             const end = Date.now() + o.countdownMs;
             const paint = () => {
                 const left = Math.max(0, Math.ceil((end - Date.now()) / 1000));
-                if (o.subFn) sub.textContent = o.subFn(left);
+                // Only on change: screen readers would announce every rewrite.
+                const next = o.subFn ? o.subFn(left) : null;
+                if (next !== null && sub.textContent !== next) sub.textContent = next;
             };
             paint();
             this.tick = setInterval(paint, 250);
@@ -431,5 +444,10 @@ export class Indicator {
     hide() {
         this.clearTimers();
         this.el?.classList.remove('is-visible');
+    }
+
+    /** Hide only if it is showing this state (so a stale repair never hides a live retry). */
+    hideIf(state) {
+        if (this.el?.classList.contains('is-visible') && this.el.dataset.state === state) this.hide();
     }
 }

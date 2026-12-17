@@ -58,10 +58,13 @@ const events = {
         journal.fail(job, failure);
         indicator.show({
             state: 'wait',
-            title: tr('iRetry', capital(tr(failure.kind)), job.attempt + 1, job.maxAttempts),
+            title: job.maxAttempts === Infinity
+                ? tr('iRetryNoLimit', capital(tr(failure.kind)), job.attempt + 1)
+                : tr('iRetry', capital(tr(failure.kind)), job.attempt + 1, job.maxAttempts),
             countdownMs: delay,
             subFn: (left) => (left > 0 ? tr('iIn', left) : tr('iNow')),
             actions: [{ label: tr('iStop'), fn: () => { job.cancel(); indicator.hide(); } }],
+            force: job.maxAttempts === Infinity,
         });
     },
     onAttempt(job) {
@@ -94,7 +97,8 @@ const events = {
     onCut(job, info) {
         log('reply broke off:', info);
         journal.cut(job, info);
-        if (job.quiet || job.type === 'impersonate' || info.kind === 'fatal') return;
+        // Only SillyTavern's own reply in the chat gets a swipe or "continue".
+        if (job.quiet || job.type === 'impersonate' || job.type === 'quiet' || info.kind === 'fatal') return;
         handleCut(info);
     },
 };
@@ -112,9 +116,53 @@ async function waitIdle(maxMs = 15000) {
     await new Promise(r => setTimeout(r, 400));
 }
 
-async function runCutAction(action) {
+const currentChatId = () => { try { return ctx().getCurrentChatId?.() ?? ctx().chatId ?? null; } catch { return null; } };
+
+// A repair belongs to the chat where the reply broke. Anything the user does there in the meantime
+// (switching chats, deleting or swiping the message, sending a new one, starting another
+// generation) makes it stale: a swipe now would hit a different message.
+let cutChat = null;
+let cutEpoch = 0;
+
+function dropPendingCut() {
+    cutEpoch++;
+    if (cutPending) { clearTimeout(cutPending); cutPending = null; }
+    if (cutChat !== null) { cutChat = null; indicator.hideIf('cut'); }
+}
+
+function watchChat() {
+    const c = ctx();
+    const es = c.eventSource;
+    const et = c.eventTypes || c.event_types;
+    if (!es?.on || !et) return;
+    eventsSeen = Boolean(et.GENERATION_STARTED);
+    for (const name of ['CHAT_CHANGED', 'MESSAGE_DELETED', 'MESSAGE_SWIPED', 'MESSAGE_SENT']) {
+        if (et[name]) es.on(et[name], dropPendingCut);
+    }
+    if (et.CHAT_CHANGED) es.on(et.CHAT_CHANGED, () => { cutStreak = 0; });
+    if (et.GENERATION_STARTED) {
+        es.on(et.GENERATION_STARTED, (type, _opts, dryRun) => {
+            if (dryRun) return; // token counting only
+            genType = typeof type === 'string' && type ? type : 'normal';
+            if (genType !== 'quiet') dropPendingCut(); // a background summary does not touch the chat
+        });
+    }
+}
+
+// What SillyTavern itself is generating now. Requests that arrive while it is idle come from
+// other extensions (summaries, trackers): they are retried, but never "repaired" with a swipe.
+let genType = null;
+let eventsSeen = false;
+function currentGeneration() {
+    if (!eventsSeen) return undefined;
+    return isGenerating() ? (genType || 'normal') : null;
+}
+
+async function runCutAction(action, epoch = cutEpoch, chatId = cutChat) {
     await waitIdle();
     if (isGenerating()) return;
+    if (epoch !== cutEpoch || (chatId !== null && chatId !== currentChatId())) return;
+    cutChat = null;
     const c = ctx();
     if (action === 'continue') {
         if (typeof c.executeSlashCommandsWithOptions === 'function') {
@@ -133,18 +181,23 @@ function handleCut(info) {
     const s = getSettings();
     const reason = tr(info.kind);
     cutStreak++;
-    if (cutPending) { clearTimeout(cutPending); cutPending = null; }
+    dropPendingCut();
+    cutChat = currentChatId();
+    const epoch = cutEpoch;
+    const chatId = cutChat;
+    const run = (action) => runCutAction(action, epoch, chatId).catch(e => console.error('[Retry Plus] repair failed', e));
 
     const manual = [
-        { label: tr('iDoSwipe'), fn: () => { indicator.hide(); runCutAction('swipe'); } },
-        { label: tr('iDoContinue'), fn: () => { indicator.hide(); runCutAction('continue'); } },
+        { label: tr('iDoSwipe'), fn: () => { indicator.hide(); run('swipe'); } },
+        { label: tr('iDoContinue'), fn: () => { indicator.hide(); run('continue'); } },
     ];
 
     if (s.cutAction === 'notify' || !s.enabled) {
         indicator.show({ state: 'cut', title: tr('iCut', reason), actions: manual, hideAfter: 12000 });
         return;
     }
-    if (cutStreak > Math.max(1, s.retries)) {
+    // 0 attempts = no limit: keep repairing until the user cancels the countdown.
+    if (Number(s.retries) !== 0 && cutStreak > Math.max(1, s.retries)) {
         indicator.show({ state: 'cut', title: tr('iCut', reason), sub: tr('iCutLimit'), actions: manual, hideAfter: 12000 });
         cutStreak = 0;
         return;
@@ -156,12 +209,13 @@ function handleCut(info) {
         title: tr('iCut', reason),
         countdownMs: wait,
         subFn: (left) => tr(action === 'continue' ? 'iCutContinue' : 'iCutSwipe', left),
-        actions: [{ label: tr('iCancel'), fn: () => { clearTimeout(cutPending); cutPending = null; indicator.hide(); } }],
+        actions: [{ label: tr('iCancel'), fn: () => dropPendingCut() }],
+        force: true, // it is about to change the chat: always leave a way to cancel
     });
     cutPending = setTimeout(() => {
         cutPending = null;
         indicator.hide();
-        runCutAction(action).catch(e => console.error('[Retry Plus] repair failed', e));
+        run(action);
     }, wait);
 }
 
@@ -170,7 +224,7 @@ function handleCut(info) {
 if (!window.__retryPlusPatched) {
     window.__retryPlusPatched = true;
     const original = window.fetch.bind(window);
-    window.fetch = createRetryFetch(original, { getSettings, events });
+    window.fetch = createRetryFetch(original, { getSettings, events, currentGeneration: () => currentGeneration() });
 }
 
 /* ---------- panel ---------- */
@@ -192,6 +246,7 @@ function init() {
     // The old extension may load after us.
     setTimeout(() => panel.setConflict(Boolean(window._fetchRetryPatched)), 3000);
     window.addEventListener('resize', () => indicator.place());
+    watchChat();
 }
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);

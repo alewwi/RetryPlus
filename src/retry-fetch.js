@@ -8,6 +8,7 @@ import {
     errorMessageFromBody,
     isChatCompletionUrl,
     isGenerationUrl,
+    isOpaqueError,
     judgeJson,
     parseCustomPhrases,
     parseRetryAfter,
@@ -56,6 +57,18 @@ function clampInt(v, lo, hi) {
     return Math.min(hi, Math.max(lo, n));
 }
 
+export const MAX_RETRIES = 30;
+// With no limit, never hammer the API: at least this long between tries.
+export const UNLIMITED_MIN_DELAY_MS = 1000;
+// Errors that say nothing about their cause get at most this many retries.
+export const OPAQUE_MAX_RETRIES = 2;
+
+/** retries setting → total attempts. 0 means no limit: until the user stops it. */
+export function attemptsFor(retries) {
+    const n = clampInt(retries, 0, MAX_RETRIES);
+    return n === 0 ? Infinity : 1 + n;
+}
+
 function sleep(ms, signals) {
     return new Promise((resolve, reject) => {
         const live = signals.filter(Boolean);
@@ -77,8 +90,11 @@ function shortDetail(text, max = 160) {
  * @param {object} options
  * @param {() => object} options.getSettings live settings, read on every call
  * @param {object} [options.events] onAttempt, onRetry, onRecovered, onGiveUp, onCut, onPass
+ * @param {() => (string|null|undefined)} [options.currentGeneration] the type of SillyTavern's own
+ *   chat generation running now (normal, swipe, continue, impersonate...), null when none is,
+ *   undefined when unknown. Requests sent while none runs come from other extensions: background.
  */
-export function createRetryFetch(originalFetch, { getSettings, events = {} }) {
+export function createRetryFetch(originalFetch, { getSettings, events = {}, currentGeneration = () => undefined }) {
     let seq = 0;
     const emit = (name, ...args) => {
         try { events[name]?.(...args); } catch (e) { console.error('[Retry Plus] event handler failed', name, e); }
@@ -111,14 +127,18 @@ export function createRetryFetch(originalFetch, { getSettings, events = {} }) {
 
         let req = null;
         try { req = body ? JSON.parse(body) : null; } catch { /* not JSON */ }
+        // Text completions and other extensions send no "type": ask SillyTavern what it is doing.
+        let gen;
+        try { gen = currentGeneration(); } catch { gen = undefined; }
+        const type = typeof req?.type === 'string' ? req.type : (gen || 'normal');
         const job = {
             id: ++seq,
             url,
-            type: typeof req?.type === 'string' ? req.type : 'normal',
-            quiet: req?.type === 'quiet',
+            type,
+            quiet: type === 'quiet' || gen === null || gen === 'quiet',
             stream: req?.stream === true || req?.streaming === true || req?.use_stream === true,
             attempt: 0,
-            maxAttempts: 1 + clampInt(settings.retries, 0, 10),
+            maxAttempts: attemptsFor(settings.retries),
             cancelled: false,
             startedAt: Date.now(),
             failures: [],
@@ -139,14 +159,17 @@ export function createRetryFetch(originalFetch, { getSettings, events = {} }) {
             }
             if (result.aborted) throw result.error;
             last = result;
-            job.failures.push({ kind: result.kind, detail: result.detail, at: Date.now() });
+            job.failures.push({ kind: result.kind, detail: result.detail, opaque: Boolean(result.opaque), at: Date.now() });
 
             const live = getSettings() || s;
-            job.maxAttempts = Math.max(attempt, 1 + clampInt(live.retries, 0, 10));
+            job.maxAttempts = Math.max(attempt, attemptsFor(live.retries));
             const retryable = live.enabled && shouldRetryKind(result.kind, live);
             if (!retryable || attempt >= job.maxAttempts || job.cancelled) break;
+            // An error with no cause at all may be a wrong key: a couple of tries, never endless.
+            if (result.opaque && job.failures.filter(f => f.opaque).length > OPAQUE_MAX_RETRIES) break;
 
-            const wait = computeDelay(result.kind, attempt, live, result.retryAfter ?? null);
+            let wait = computeDelay(result.kind, attempt, live, result.retryAfter ?? null);
+            if (job.maxAttempts === Infinity) wait = Math.max(wait, UNLIMITED_MIN_DELAY_MS);
             job.nextAt = Date.now() + wait;
             emit('onRetry', job, result, wait);
             try {
@@ -191,6 +214,7 @@ async function runAttempt(originalFetch, self, target, baseInit, body, userSigna
         if (useTimers && stallMs > 0) stallTimer = setTimeout(() => { timedOut = 'stall'; ac.abort('retry-plus-stall'); }, stallMs);
     };
     const clearStart = () => { clearTimeout(startTimer); startTimer = null; };
+    const clearStall = () => { clearTimeout(stallTimer); stallTimer = null; };
     const stopTimers = () => { clearTimeout(startTimer); clearTimeout(stallTimer); startTimer = stallTimer = null; };
     const detach = () => {
         stopTimers();
@@ -219,6 +243,7 @@ async function runAttempt(originalFetch, self, target, baseInit, body, userSigna
             return {
                 ok: false,
                 kind,
+                opaque: kind === 'server' && isOpaqueError(text),
                 status: res.status,
                 detail: shortDetail(`HTTP ${res.status}${msg ? ' · ' + msg : ''}`),
                 response: rebuild(res, text),
@@ -231,7 +256,7 @@ async function runAttempt(originalFetch, self, target, baseInit, body, userSigna
         const ctype = (res.headers.get('content-type') || '').toLowerCase();
         const isStream = ctype.includes('text/event-stream') || (job.stream && !ctype.includes('json'));
         if (isStream && res.body) {
-            return await watchStream(res, { ac, userSignal, job, s, phrases, armStall, clearStart, detach, failFromError, emit, timed: () => timedOut });
+            return await watchStream(res, { ac, userSignal, job, s, phrases, armStall, clearStall, clearStart, detach, failFromError, emit, timed: () => timedOut });
         }
 
         const text = await res.text();
@@ -240,14 +265,14 @@ async function runAttempt(originalFetch, self, target, baseInit, body, userSigna
         try { data = JSON.parse(text); } catch { return { ok: true, response: rebuild(res, text) }; }
         const v = judgeJson(data, { phrases, checkShort: s.checkShort, minChars: Number(s.minChars) || 0, quiet: job.quiet });
         if (v.kind === 'ok') return { ok: true, response: rebuild(res, text) };
-        return { ok: false, kind: v.kind, detail: shortDetail(v.detail), response: rebuild(res, text) };
+        return { ok: false, kind: v.kind, opaque: Boolean(v.opaque), detail: shortDetail(v.detail), response: rebuild(res, text) };
     } catch (err) {
         return failFromError(err);
     }
 }
 
 async function watchStream(res, ctx) {
-    const { ac, userSignal, job, s, phrases, armStall, clearStart, detach, failFromError, emit } = ctx;
+    const { ac, userSignal, job, s, phrases, armStall, clearStall, clearStart, detach, failFromError, emit } = ctx;
     const reader = res.body.getReader();
     const watcher = new StreamWatcher({ phrases });
     const held = [];
@@ -288,6 +313,7 @@ async function watchStream(res, ctx) {
 
     // Phase 2: the answer is flowing. Pass it on and watch for a cut.
     clearStart();
+    clearStall();
     const s2 = s;
     let finished = false;
     const finish = () => { if (!finished) { finished = true; detach(); } };
@@ -308,7 +334,11 @@ async function watchStream(res, ctx) {
         async pull(controller) {
             if (finished) return;
             try {
+                // Count silence only while we are actually waiting on the network: SillyTavern's
+                // smooth streaming reads slowly on purpose, and that is not a stall.
+                armStall();
                 const { done, value } = await reader.read();
+                clearStall();
                 if (done) {
                     watcher.flush();
                     finish();
@@ -317,7 +347,6 @@ async function watchStream(res, ctx) {
                     return;
                 }
                 watcher.feed(value);
-                armStall();
                 controller.enqueue(value);
             } catch (err) {
                 const timed = ctx.timed();

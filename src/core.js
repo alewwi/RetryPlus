@@ -119,12 +119,36 @@ const RETRY_STATUS = new Set([408, 409, 425, 429, 500, 502, 503, 504, 520, 521, 
 
 /** Classify a non-2xx HTTP answer. */
 export function classifyHttpError(status, bodyText, phrases = []) {
-    const byText = classifyErrorText(errorMessageFromBody(bodyText) || bodyText, phrases);
+    const info = payloadOf(bodyText);
+    const byText = classifyErrorText(info?.error || bodyText, phrases);
     if (byText === 'server' && status === 429) return 'rate';
     if (byText) return byText;
     if (status === 429) return 'rate';
+    // SillyTavern re-sends many upstream errors as 500 with the provider's own body
+    // (Gemini, Mistral, NovelAI...): the code inside says what really happened.
+    const inner = info?.errorCode;
+    if (status === 500 && inner && inner !== 500) {
+        if (inner === 429) return 'rate';
+        return RETRY_STATUS.has(inner) ? 'server' : 'fatal';
+    }
     if (RETRY_STATUS.has(status)) return 'server';
     return 'fatal';
+}
+
+function payloadOf(bodyText) {
+    if (!bodyText) return null;
+    try { return inspectPayload(JSON.parse(bodyText)); } catch { return null; }
+}
+
+/**
+ * An error that says nothing about its cause: SillyTavern's bare {error: true} (Claude non-stream)
+ * or "Unknown error occurred". It may be an overload worth a retry or a wrong key that never heals,
+ * so it is retried only a couple of times, even with no limit set.
+ */
+export function isOpaqueError(bodyText) {
+    const info = payloadOf(bodyText);
+    if (!info?.error || info.errorCode) return false;
+    return info.error === 'error' || statusFromReason(info.error) === 'unknown';
 }
 
 function partsText(content) {
@@ -175,7 +199,13 @@ export function inspectPayload(data) {
 
     // Errors
     const err = data.error ?? data.detail?.error ?? (data.type === 'error' ? (data.error ?? data) : null);
-    if (err) {
+    if (err === true && (data.response !== undefined || data.status !== undefined)) {
+        // SillyTavern text completions: {error: true, status: 403 | 'ECONNREFUSED', response: provider body}
+        const body = typeof data.response === 'string' ? (errorMessageFromBody(data.response) || data.response) : errorToString(data.response);
+        info.error = [body, typeof data.status === 'string' ? data.status : ''].filter(Boolean).join(' ') || 'error';
+        const code = Number(data.status);
+        if (Number.isFinite(code) && code >= 100) info.errorCode = code;
+    } else if (err) {
         info.error = errorToString(err);
         const code = Number(err?.code ?? err?.status ?? data.status);
         if (Number.isFinite(code) && code >= 100) info.errorCode = code;
@@ -192,6 +222,8 @@ export function inspectPayload(data) {
         const msg = c.message || c.delta || {};
         info.text += partsText(msg.content) + (typeof c.text === 'string' ? c.text : '');
         info.reasoning += (msg.reasoning_content || msg.reasoning || '') + (typeof msg.thinking === 'string' ? msg.thinking : '');
+        // Text completions (Ollama, OpenRouter) put thoughts on the choice itself.
+        if (!c.message && !c.delta) info.reasoning += (typeof c.reasoning === 'string' ? c.reasoning : '') + (typeof c.thinking === 'string' ? c.thinking : '');
         if (msg.refusal) { info.block = 'refusal'; }
         if (Array.isArray(msg.tool_calls) && msg.tool_calls.length) info.tool = true;
         if (msg.function_call) info.tool = true;
@@ -259,6 +291,21 @@ export function inspectPayload(data) {
     return info;
 }
 
+const REASON_CODE = {
+    'bad request': 400, 'unauthorized': 401, 'payment required': 402, 'forbidden': 403, 'not found': 404,
+    'request timeout': 408, 'conflict': 409, 'too early': 425, 'too many requests': 429,
+    'internal server error': 500, 'bad gateway': 502, 'service unavailable': 503, 'gateway timeout': 504,
+    'web server returned an unknown error': 520, 'web server is down': 521, 'connection timed out': 522,
+    'origin is unreachable': 523, 'a timeout occurred': 524, 'site is overloaded': 529,
+};
+
+/** An HTTP status from a bare reason phrase; 'unknown' for SillyTavern's "Unknown error occurred". */
+function statusFromReason(text) {
+    const t = String(text || '').trim().toLowerCase();
+    if (t === 'unknown error occurred') return 'unknown';
+    return REASON_CODE[t] ?? null;
+}
+
 /**
  * Judge a whole non-stream JSON reply.
  * @returns {{kind: string, detail: string}} kind 'ok' when the reply is fine
@@ -266,10 +313,16 @@ export function inspectPayload(data) {
 export function judgeJson(data, { phrases = [], checkShort = false, minChars = 0, quiet = false } = {}) {
     const info = inspectPayload(data);
     if (info.error) {
+        // OpenAI's own "no money" flag, passed on by SillyTavern.
+        if (data?.quota_error === true) return { kind: 'fatal', detail: info.error };
         const k = classifyErrorText(info.error, phrases);
         if (k) return { kind: k, detail: info.error };
-        if (info.errorCode === 429) return { kind: 'rate', detail: info.error };
-        if (info.errorCode && RETRY_STATUS.has(info.errorCode)) return { kind: 'server', detail: info.error };
+        // SillyTavern answers a failed non-stream OpenAI-compatible request with 200 and only the
+        // status text ({error:{message:'Internal Server Error'}}): recover the status from it.
+        const code = info.errorCode ?? statusFromReason(info.error);
+        if (code === 429) return { kind: 'rate', detail: info.error };
+        if (code && RETRY_STATUS.has(code)) return { kind: 'server', detail: info.error };
+        if (code === 'unknown') return { kind: 'server', detail: info.error, opaque: true };
         return { kind: 'fatal', detail: info.error };
     }
     if (info.block) return { kind: 'censor', detail: String(info.block) };
@@ -288,6 +341,8 @@ export function judgeJson(data, { phrases = [], checkShort = false, minChars = 0
  * Watches a Server-Sent Events stream chunk by chunk.
  * Remembers whether the answer has started and how the stream ended.
  */
+const TAIL_CHARS = 400;
+
 export class StreamWatcher {
     constructor({ phrases = [] } = {}) {
         this.phrases = phrases;
@@ -304,6 +359,7 @@ export class StreamWatcher {
         this.custom = null;
         this.events = 0;
         this.rawHead = '';
+        this.tail = '';
     }
 
     get hasContent() { return this.contentChars > 0 || this.tool; }
@@ -352,7 +408,11 @@ export class StreamWatcher {
         if (info.block) this.block = info.block;
         if (info.text) {
             this.contentChars += info.text.length;
-            if (!this.custom && matchesCustom(info.text, this.phrases)) this.custom = info.text.slice(0, 120);
+            if (this.phrases.length && !this.custom) {
+                // A phrase arrives split into tokens: look at the recent text, not one piece.
+                this.tail = (this.tail + info.text).slice(-TAIL_CHARS);
+                if (matchesCustom(this.tail, this.phrases)) this.custom = this.tail.slice(-120);
+            }
         }
         if (info.reasoning) this.reasoningChars += info.reasoning.length;
         if (info.tool || info.media) this.tool = true;
