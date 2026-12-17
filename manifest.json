@@ -1,0 +1,11 @@
+{
+    "display_name": "Retry Plus",
+    "loading_order": 1,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "alewwi",
+    "version": "1.0.0",
+    "homePage": "https://github.com/alewwi/RetryPlus"
+}
