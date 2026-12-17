@@ -765,23 +765,27 @@ p.rp-sub {
 #rp-indicator {
     position: fixed;
     z-index: 3001;
-    inset-inline-start: var(--rp-center, 50%);
+    /* Measured screen geometry of the input field, so physical left on purpose. */
+    left: var(--rp-left, 8px);
     top: var(--rp-top, 70vh);
+    box-sizing: border-box;
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 10px;
-    max-width: min(520px, calc(100vw - 16px));
+    justify-content: flex-end;
+    gap: 6px 10px;
+    width: var(--rp-width, calc(100vw - 16px));
     padding: 6px 6px 6px 8px;
-    border-radius: 999px;
+    border-radius: var(--rp-radius, 16px);
     color: var(--rp-text);
-    background: color-mix(in oklab, var(--SmartThemeBlurTintColor, rgb(23 23 23)) 88%, transparent);
-    -webkit-backdrop-filter: blur(14px) saturate(1.4);
-    backdrop-filter: blur(14px) saturate(1.4);
+    /* See-through, so the chat stays visible behind the bar. */
+    background: color-mix(in oklab, var(--SmartThemeBlurTintColor, rgb(23 23 23)) 60%, transparent);
+    -webkit-backdrop-filter: blur(8px) saturate(1.2);
+    backdrop-filter: blur(8px) saturate(1.2);
     box-shadow:
         0 0 0 1px var(--rp-line),
-        0 8px 24px rgb(0 0 0 / 0.28),
-        0 2px 6px rgb(0 0 0 / 0.2);
-    translate: -50% calc(-100% + 6px);
+        0 6px 18px rgb(0 0 0 / 0.18);
+    translate: 0 calc(-100% + 6px);
     opacity: 0;
     pointer-events: none;
     transition-property: opacity, translate;
@@ -789,9 +793,14 @@ p.rp-sub {
     transition-timing-function: var(--rp-ease);
 }
 
+/* Fast UI turns every blur off: without it the chat text would fight ours, so let less of it through. */
+body.no-blur #rp-indicator {
+    background: color-mix(in oklab, var(--SmartThemeBlurTintColor, rgb(23 23 23)) 86%, transparent);
+}
+
 #rp-indicator.is-visible {
     opacity: 1;
-    translate: -50% -100%;
+    translate: 0 -100%;
     pointer-events: auto;
 }
 
@@ -863,6 +872,7 @@ p.rp-sub {
 
 .rp-ind__text {
     display: flex;
+    flex: 1 1 160px;
     flex-direction: column;
     min-width: 0;
     line-height: 1.25;
@@ -923,19 +933,6 @@ p.rp-sub {
     outline-offset: 2px;
 }
 
-@media (max-width: 520px) {
-    #rp-indicator {
-        inset-inline-start: 50%;
-        border-radius: 18px;
-        flex-wrap: wrap;
-        justify-content: flex-end;
-    }
-
-    .rp-ind__text {
-        flex: 1 1 auto;
-    }
-}
-
 /* The panel adapts to its own column, which can be narrow on a desktop too. */
 @container rp-panel (max-width: 380px) {
     .rp-tries {
@@ -987,6 +984,6 @@ p.rp-sub {
 
     #rp-indicator,
     #rp-indicator.is-visible {
-        translate: -50% -100%;
+        translate: 0 -100%;
     }
 }

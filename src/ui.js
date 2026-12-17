@@ -366,13 +366,19 @@ export class Indicator {
         const form = document.getElementById('send_form') || document.getElementById('form_sheld');
         if (!el) return;
         // Measured from the top: SillyTavern puts a transform on <html>, which breaks `bottom` for fixed elements.
+        // The bar spans the input field: same left edge, same width, same corner rounding.
         const r = form?.getBoundingClientRect();
-        if (r && r.height > 0) {
+        if (r && r.height > 0 && r.width > 0) {
             el.style.setProperty('--rp-top', `${Math.max(8, r.top - 8)}px`);
-            el.style.setProperty('--rp-center', `${r.left + r.width / 2}px`);
+            el.style.setProperty('--rp-left', `${r.left}px`);
+            el.style.setProperty('--rp-width', `${r.width}px`);
+            const radius = parseFloat(getComputedStyle(form).borderTopLeftRadius) || 0;
+            el.style.setProperty('--rp-radius', `${Math.min(24, Math.max(12, radius))}px`);
         } else {
             el.style.setProperty('--rp-top', `${window.innerHeight - 96}px`);
-            el.style.setProperty('--rp-center', '50%');
+            el.style.removeProperty('--rp-left');
+            el.style.removeProperty('--rp-width');
+            el.style.removeProperty('--rp-radius');
         }
     }
 
