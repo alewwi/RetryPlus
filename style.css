@@ -596,8 +596,40 @@ p.rp-sub {
     animation: rp-open 200ms var(--rp-ease);
 }
 
+.rp-why {
+    display: grid;
+    grid-template-columns: 18px 1fr;
+    gap: 8px;
+    font-size: 1.06em;
+    line-height: 1.4;
+}
+
+.rp-why i {
+    margin-block-start: 3px;
+    text-align: center;
+}
+
+.rp-why b,
+.rp-why span {
+    display: block;
+    text-wrap: pretty;
+}
+
+.rp-why b {
+    font-weight: 600;
+    color: var(--rp-text);
+}
+
+.rp-why span {
+    color: color-mix(in oklab, var(--rp-text) 88%, transparent);
+}
+
 .rp-row__more code {
     display: block;
+    max-height: 180px;
+    overflow: auto;
+    overscroll-behavior: contain;
+    user-select: text;
     padding: 6px 8px;
     border-radius: 6px;
     font-size: 0.95em;
@@ -787,8 +819,9 @@ p.rp-sub {
         0 6px 18px rgb(0 0 0 / 0.18);
     translate: 0 calc(-100% + 6px);
     opacity: 0;
+    visibility: hidden; /* no Tab stops on a bar that is not there */
     pointer-events: none;
-    transition-property: opacity, translate;
+    transition-property: opacity, translate, visibility;
     transition-duration: 200ms;
     transition-timing-function: var(--rp-ease);
 }
@@ -800,6 +833,7 @@ body.no-blur #rp-indicator {
 
 #rp-indicator.is-visible {
     opacity: 1;
+    visibility: visible;
     translate: 0 -100%;
     pointer-events: auto;
 }
@@ -893,6 +927,72 @@ body.no-blur #rp-indicator {
     white-space: nowrap;
 }
 
+/* Long to read and grows upwards: with the keyboard open it must not leave the screen. */
+#rp-indicator.is-note {
+    max-height: calc(var(--rp-top, 70vh) - 8px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
+
+body.no-blur #rp-indicator.is-note {
+    background: color-mix(in oklab, var(--SmartThemeBlurTintColor, rgb(23 23 23)) 95%, transparent);
+}
+
+/* An explanation is read in full: no cutting it to one line. */
+#rp-indicator.is-note .rp-ind__sub {
+    overflow: visible;
+    white-space: normal;
+    line-height: 1.4;
+    text-wrap: pretty;
+    opacity: 1; /* SillyTavern and some themes dim every <small> */
+    color: color-mix(in oklab, var(--rp-text) 88%, transparent);
+}
+
+#rp-indicator.is-note .rp-ind__text {
+    flex-basis: 240px;
+    gap: 2px;
+}
+
+.rp-ind__more {
+    flex: 1 0 100%;
+    min-width: 0;
+    animation: rp-open 200ms var(--rp-ease);
+}
+
+.rp-ind__more[hidden],
+.rp-ind__more p[hidden] {
+    display: none;
+}
+
+#rp-indicator .rp-ind__more pre {
+    box-sizing: border-box;
+    max-height: min(240px, 32vh);
+    margin: 0;
+    padding: 8px 10px;
+    overflow: auto;
+    overscroll-behavior: contain;
+    border: none;
+    border-radius: 10px;
+    font-family: var(--monoFontFamily, ui-monospace, monospace);
+    font-size: 0.78em;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    color: var(--rp-text);
+    /* Denser than the bar: code over a see-through chat is hard to read. */
+    background: color-mix(in oklab, var(--SmartThemeBlurTintColor, rgb(23 23 23)) 80%, transparent);
+    box-shadow: inset 0 0 0 1px var(--rp-line);
+    user-select: text;
+}
+
+.rp-ind__more p {
+    margin: 6px 4px 2px;
+    font-size: 0.78em;
+    line-height: 1.4;
+    color: color-mix(in oklab, var(--rp-text) 88%, transparent);
+    text-wrap: pretty;
+}
+
 .rp-ind__actions {
     display: flex;
     gap: 4px;
@@ -933,6 +1033,7 @@ body.no-blur #rp-indicator {
     scale: 0.96;
 }
 
+#rp-indicator .rp-ind__more pre:focus-visible,
 #rp-indicator .rp-ind__btn:focus-visible {
     outline: 2px solid var(--rp-accent);
     outline-offset: 2px;

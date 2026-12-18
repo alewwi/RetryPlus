@@ -7,6 +7,7 @@ import {
     computeDelay,
     errorMessageFromBody,
     isChatCompletionUrl,
+    isLongLimit,
     isGenerationUrl,
     isOpaqueError,
     judgeJson,
@@ -140,6 +141,8 @@ export function createRetryFetch(originalFetch, { getSettings, events = {}, curr
             type,
             quiet: type === 'quiet' || gen === null || gen === 'quiet',
             stream: req?.stream === true || req?.streaming === true || req?.use_stream === true,
+            // Straight to the provider. A proxy may have many keys: the next try can get another one.
+            direct: typeof req?.chat_completion_source === 'string' && req.chat_completion_source !== 'custom' && !req.reverse_proxy,
             attempt: 0,
             maxAttempts: attemptsFor(settings.retries),
             cancelled: false,
@@ -163,6 +166,9 @@ export function createRetryFetch(originalFetch, { getSettings, events = {}, curr
                 return result.response;
             }
             if (result.aborted) throw result.error;
+            // A limit on the user's own key that will not come back soon: more tries only waste time.
+            if (result.kind === 'rate' && job.direct && isLongLimit(result.raw)) result.kind = 'fatal';
+            result.stream = job.stream;
             last = result;
             job.failures.push({ kind: result.kind, detail: result.detail, opaque: Boolean(result.opaque), at: Date.now() });
 
@@ -202,6 +208,7 @@ async function runAttempt(originalFetch, self, target, baseInit, body, userSigna
     const phrases = parseCustomPhrases(s.customPhrases);
     const ac = new AbortController();
     let timedOut = null;
+    let answered = false; // the server has replied: a later break is not "no connection to SillyTavern"
     let startTimer = null;
     let stallTimer = null;
     const onUser = () => ac.abort(userSignal.reason);
@@ -232,15 +239,16 @@ async function runAttempt(originalFetch, self, target, baseInit, body, userSigna
     const failFromError = (err) => {
         detach();
         if (userSignal?.aborted) return { ok: false, aborted: true, error: abortError(userSignal.reason ?? err) };
-        if (timedOut === 'timeout') return { ok: false, kind: 'timeout', detail: `no answer in ${Math.round(startMs / 1000)} s`, error: err };
-        if (timedOut === 'stall') return { ok: false, kind: 'stall', detail: `stream silent for ${Math.round(stallMs / 1000)} s`, error: err };
+        if (timedOut === 'timeout') return { ok: false, kind: 'timeout', detail: `no answer in ${Math.round(startMs / 1000)} s`, seconds: Math.round(startMs / 1000), error: err };
+        if (timedOut === 'stall') return { ok: false, kind: 'stall', detail: `stream silent for ${Math.round(stallMs / 1000)} s`, seconds: Math.round(stallMs / 1000), error: err };
         if (job.cancelled) return { ok: false, kind: 'cancelled', detail: 'cancelled', error: abortError('cancelled') };
-        return { ok: false, kind: 'network', detail: shortDetail(err?.message || String(err)), error: err };
+        return { ok: false, kind: 'network', detail: shortDetail(err?.message || String(err)), answered, error: err };
     };
 
     try {
         armStart();
         const res = await originalFetch.call(self, target, { ...baseInit, body, signal: ac.signal });
+        answered = true;
 
         if (!res.ok) {
             const text = await res.text().catch(() => '');
@@ -252,6 +260,8 @@ async function runAttempt(originalFetch, self, target, baseInit, body, userSigna
                 kind,
                 opaque: kind === 'server' && isOpaqueError(text),
                 status: res.status,
+                statusText: res.statusText,
+                raw: text,
                 detail: shortDetail(`HTTP ${res.status}${msg ? ' · ' + msg : ''}`),
                 response: rebuild(res, text),
                 retryAfter: parseRetryAfter(res.headers.get('retry-after')) ?? retryAfterFromText(text),
@@ -272,7 +282,7 @@ async function runAttempt(originalFetch, self, target, baseInit, body, userSigna
         try { data = JSON.parse(text); } catch { return { ok: true, response: rebuild(res, text) }; }
         const v = judgeJson(data, { phrases, checkShort: s.checkShort, minChars: Number(s.minChars) || 0, quiet: job.quiet });
         if (v.kind === 'ok') return { ok: true, response: rebuild(res, text) };
-        return { ok: false, kind: v.kind, opaque: Boolean(v.opaque), detail: shortDetail(v.detail), response: rebuild(res, text) };
+        return { ok: false, kind: v.kind, opaque: Boolean(v.opaque), status: res.status, raw: text, detail: shortDetail(v.detail), response: rebuild(res, text) };
     } catch (err) {
         return failFromError(err);
     }
@@ -316,7 +326,7 @@ async function watchStream(res, ctx) {
         detach();
         const v = watcher.verdict(false);
         const kind = v.kind === 'ok' ? 'empty' : v.kind;
-        return { ok: false, kind, detail: shortDetail(v.detail), retryAfter: retryAfterFromText(watcher.error), response: rebuild(res, concatBytes(held)) };
+        return { ok: false, kind, status: res.status, raw: watcher.raw, detail: shortDetail(v.detail), retryAfter: retryAfterFromText(watcher.error), response: rebuild(res, concatBytes(held)) };
     }
 
     // Phase 2: the answer is flowing. Pass it on and watch for a cut.
@@ -330,7 +340,11 @@ async function watchStream(res, ctx) {
         if (v.kind === 'ok' && s2.checkShort && !job.quiet && Number(s2.minChars) > 0 && watcher.contentChars < Number(s2.minChars)) {
             v = { kind: 'short', detail: `${watcher.contentChars} < ${s2.minChars}` };
         }
-        if (v.kind !== 'ok') emit('onCut', job, { kind: v.kind, detail: shortDetail(v.detail) });
+        if (v.kind !== 'ok') {
+            // Without an error inside the stream there is only story text: nothing to show in "Details".
+            const raw = watcher.error || watcher.block ? watcher.raw : '';
+            emit('onCut', job, { kind: v.kind, detail: shortDetail(v.detail), raw, seconds: v.seconds, stream: true, answered: true });
+        }
         else emit('onStreamDone', job);
     };
 
@@ -377,6 +391,7 @@ async function watchStream(res, ctx) {
                 report({
                     kind: timed === 'stall' ? 'stall' : 'network',
                     detail: timed === 'stall' ? `stream silent for ${s2.stallTimeoutSec} s` : (err?.message || String(err)),
+                    seconds: s2.stallTimeoutSec,
                 });
             }
         },

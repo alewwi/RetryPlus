@@ -5,7 +5,7 @@
 
 import { createRetryFetch } from './src/retry-fetch.js';
 import { setLanguage, tr } from './src/i18n.js';
-import { Indicator, Journal, renderPanel } from './src/ui.js';
+import { Indicator, Journal, describe, renderPanel } from './src/ui.js';
 
 const KEY = 'RetryPlus';
 const DEFAULTS = Object.freeze({
@@ -65,23 +65,27 @@ const events = {
     onRecovered(job) {
         log(`recovered on attempt ${job.attempt}`);
         journal.finish(job, 'saved');
-        indicator.show({ state: 'ok', title: tr('iRecovered', job.attempt), hideAfter: 2600 });
+        show(job, { state: 'ok', title: tr('iRecovered', job.attempt), hideAfter: 2600 });
     },
     onGiveUp(job, failure) {
         log('gave up:', failure);
-        journal.finish(job, job.cancelled ? 'stopped' : 'lost', failure);
-        if (job.cancelled) { indicator.hide(); return; }
-        indicator.show({ state: 'bad', title: tr('iGaveUp', job.attempt, tr(failure?.kind || 'fatal')), sub: failure?.detail || '', hideAfter: 6000 });
+        // "Stop" in the middle of a try is not a cause: the journal keeps the real one.
+        journal.finish(job, job.cancelled ? 'stopped' : 'lost', failure?.kind === 'cancelled' ? undefined : failure);
+        if (job.cancelled) { hide(job); return; }
+        if (!job.quiet) { explain(failure, failure?.kind === 'fatal' ? tr('nNoHelp') : tr('nTried', job.attempt)); return; }
+        show(job, { state: 'bad', title: tr('iGaveUp', job.attempt, tr(failure?.kind || 'fatal')), sub: failure?.detail || '', hideAfter: 6000 });
     },
     onPass(job, failure) {
         // First try failed with something retrying will not fix (wrong key, bad request) or a switched-off kind.
         log('not retried:', failure);
         journal.finish(job, 'pass', failure);
+        // Background requests of other extensions are explained only in the journal.
+        if (!job.quiet) explain(failure, tr(failure?.kind === 'fatal' ? 'nNoHelp' : 'nOff'));
     },
     onAbort(job) {
         log('stopped by the user');
         journal.finish(job, 'stopped');
-        indicator.hide();
+        hide(job);
     },
     onStreamDone(job) {
         if (!job.quiet) cutStreak = 0;
@@ -90,15 +94,42 @@ const events = {
         log('reply broke off:', info);
         journal.cut(job, info);
         // Only SillyTavern's own reply in the chat gets a swipe or "continue".
-        if (job.quiet || job.type === 'impersonate' || job.type === 'quiet' || info.kind === 'fatal') return;
+        if (job.quiet || job.type === 'quiet') return;
+        if (info.kind === 'fatal') { explain(info, tr('nNoHelp')); return; }
+        if (job.type === 'impersonate') return;
         handleCut(info);
     },
 };
 
+/** A background request must not push out an explanation the user has not closed yet. */
+function show(job, o) {
+    if (job.quiet && indicator.sticky && !o.force) return;
+    indicator.show(o);
+}
+
+function hide(job) {
+    if (!(job.quiet && indicator.sticky)) indicator.hide();
+}
+
+/** What happened, in plain words. Stays until closed, or until the next message or another chat. */
+function explain(failure, lead) {
+    if (!failure) return;
+    const why = describe(failure);
+    indicator.show({
+        state: 'bad',
+        icon: why.icon,
+        title: why.title,
+        sub: `${lead} ${why.tip}`,
+        more: { text: why.raw, note: why.note },
+        actions: [{ label: tr('iClose'), fn: () => indicator.hide() }],
+        sticky: true,
+    });
+}
+
 /** The bar of a retry: a countdown with "Now", or "trying…" while the request is on its way (delay 0). */
 function showRetry(job, kind, attempt, delay) {
     const stop = { label: tr('iStop'), fn: () => { job.cancel(); indicator.hide(); } };
-    indicator.show({
+    show(job, {
         state: 'wait',
         title: job.maxAttempts === Infinity
             ? tr('iRetryNoLimit', capital(tr(kind)), attempt)
@@ -148,11 +179,17 @@ function watchChat() {
         if (et[name]) es.on(et[name], dropPendingCut);
     }
     if (et.CHAT_CHANGED) es.on(et.CHAT_CHANGED, () => { cutStreak = 0; });
+    // The next message makes an old explanation stale.
+    for (const name of ['CHAT_CHANGED', 'MESSAGE_SENT']) {
+        if (et[name]) es.on(et[name], () => indicator.hideIf('bad'));
+    }
     if (et.GENERATION_STARTED) {
         es.on(et.GENERATION_STARTED, (type, _opts, dryRun) => {
             if (dryRun) return; // token counting only
             genType = typeof type === 'string' && type ? type : 'normal';
-            if (genType !== 'quiet') dropPendingCut(); // a background summary does not touch the chat
+            if (genType === 'quiet') return; // a background summary does not touch the chat
+            dropPendingCut();
+            indicator.hideIf('bad');
         });
     }
 }

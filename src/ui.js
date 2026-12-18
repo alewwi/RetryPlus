@@ -1,9 +1,45 @@
 // Retry Plus: settings panel, session journal and the indicator above the input.
 
 import { tr } from './i18n.js';
+import { explainFailure, rawReport } from './explain.js';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const timeOf = (ts) => new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+const ICONS = {
+    key: 'fa-key', balance: 'fa-wallet', daily: 'fa-calendar-day', ban: 'fa-ban', region: 'fa-earth-europe',
+    model: 'fa-cube', context: 'fa-book-open', param: 'fa-sliders', prefill: 'fa-pen', forbidden: 'fa-lock',
+    notfound: 'fa-map-location-dot', refused: 'fa-circle-exclamation', unknown: 'fa-circle-question', offline: 'fa-plug',
+    pool: 'fa-users', rate: 'fa-gauge-high', server: 'fa-server', network: 'fa-wifi', broken: 'fa-link-slash',
+    timeout: 'fa-hourglass-end', stall: 'fa-hourglass-half', censor: 'fa-eye-slash', empty: 'fa-comment-slash',
+    short: 'fa-ruler', custom: 'fa-quote-left', cut: 'fa-scissors',
+    csrf: 'fa-rotate-right', thoughts: 'fa-brain', thinking: 'fa-brain', streamon: 'fa-water', noclient: 'fa-ban',
+    symbols: 'fa-font', blank: 'fa-file', privacy: 'fa-user-shield', feature: 'fa-puzzle-piece', group: 'fa-users-slash',
+    verify: 'fa-user-check', project: 'fa-folder-open', terms: 'fa-gavel', upstream: 'fa-server', link: 'fa-link-slash',
+    nofree: 'fa-tag', reset: 'fa-clock', penalty: 'fa-sliders', both: 'fa-sliders',
+};
+
+/** 34 478 000 ms → "9 h 35 min" */
+function span(ms) {
+    const min = Math.max(1, Math.round(ms / 60_000));
+    const [d, h, m] = [Math.floor(min / 1440), Math.floor(min / 60) % 24, min % 60];
+    const parts = [[d, 'uDay'], [h, 'uHour'], [m, 'uMin']].filter(([n]) => n);
+    return parts.slice(0, 2).map(([n, unit]) => n + '\u00a0' + tr(unit)).join(' ');
+}
+
+/** A failure in plain words: what happened, what to do, and the error itself for "Details". */
+export function describe(failure) {
+    const { id, args: found, partial } = explainFailure(failure);
+    const args = id === 'reset' ? [span(found[0])] : found;
+    return {
+        icon: ICONS[id],
+        title: tr('x_' + id, ...args),
+        // "The reason is in the text" would be a lie when SillyTavern kept the text to itself.
+        tip: id === 'refused' && partial ? tr('nConsole') : tr('x_' + id + '_tip', ...args),
+        note: partial ? [tr('nPartial'), failure.stream ? '' : tr('nPartialStream')].filter(Boolean).join(' ') : '',
+        raw: rawReport(failure),
+    };
+}
 
 /* ---------------- Journal ---------------- */
 
@@ -17,7 +53,7 @@ export class Journal {
     entry(job) {
         let e = this.items.find(x => x.id === job.id);
         if (!e) {
-            e = { id: job.id, at: job.startedAt || Date.now(), quiet: job.quiet, type: job.type, marks: [], outcome: null, detail: '' };
+            e = { id: job.id, at: job.startedAt || Date.now(), quiet: job.quiet, type: job.type, marks: [], outcome: null, failure: null };
             this.items.unshift(e);
             if (this.items.length > this.limit) this.items.length = this.limit;
         }
@@ -27,7 +63,7 @@ export class Journal {
     fail(job, failure) {
         const e = this.entry(job);
         e.marks.push(failure.kind);
-        e.detail = failure.detail || '';
+        this.keep(e, failure);
         this.emit();
     }
 
@@ -35,7 +71,7 @@ export class Journal {
         const e = this.entry(job);
         // The last failure was already recorded by fail(); add it only if it came straight here.
         if (failure && e.marks.length < job.attempt) e.marks.push(failure.kind);
-        if (failure?.detail) e.detail = failure.detail;
+        if (failure) this.keep(e, failure);
         e.outcome = outcome;
         e.attempts = job.attempt;
         this.emit();
@@ -45,8 +81,13 @@ export class Journal {
         const e = this.entry(job);
         e.outcome = 'cut';
         e.cutKind = info.kind;
-        e.detail = info.detail || '';
+        this.keep(e, info);
         this.emit();
+    }
+
+    /** Only what the explanation needs: no Response objects, and not the whole of a huge body. */
+    keep(e, { kind, detail, raw, status, statusText, seconds, stream, answered }) {
+        e.failure = { kind, detail, raw: String(raw || '').slice(0, 20_000), status, statusText, seconds, stream, answered };
     }
 
     clear() { this.items = []; this.emit(); }
@@ -98,6 +139,7 @@ function renderJournal(root, journal) {
     }
     const open = new Set([...list.querySelectorAll('details[open]')].map(d => d.dataset.id));
     list.innerHTML = journal.items.slice(0, 12).map(e => {
+        const why = e.failure ? describe(e.failure) : null;
         const kinds = [...new Set(e.marks.concat(e.outcome === 'cut' ? [e.cutKind || 'cut'] : []))].map(k => tr(k)).join(', ');
         return `
         <details class="rp-row rp-row--${esc(e.outcome || 'live')}" data-id="${e.id}" ${open.has(String(e.id)) ? 'open' : ''}>
@@ -108,7 +150,13 @@ function renderJournal(root, journal) {
             </summary>
             <div class="rp-row__more">
                 <div><span>${esc(e.quiet ? tr('typeQuiet') : tr('typeChat'))}</span>${kinds ? ` · ${esc(kinds)}` : ''}</div>
-                ${e.detail ? `<code>${esc(e.detail)}</code>` : ''}
+                ${why ? `
+                <div class="rp-why">
+                    <i class="fa-solid ${why.icon}" aria-hidden="true"></i>
+                    <div><b>${esc(why.title)}</b>${e.outcome === 'saved' ? '' : `<span>${esc(why.tip)}</span>`}</div>
+                </div>
+                ${why.raw ? `<code tabindex="0">${esc(why.raw)}</code>` : ''}
+                ${why.note ? `<div>${esc(why.note)}</div>` : ''}` : ''}
             </div>
         </details>`;
     }).join('');
@@ -338,7 +386,7 @@ export class Indicator {
         this.el = null;
         this.timer = null;
         this.tick = null;
-        this.onAction = null;
+        this.sticky = false;
     }
 
     ensure() {
@@ -356,10 +404,20 @@ export class Indicator {
                 <i class="fa-solid fa-scissors rp-ind__icon rp-ind__icon--cut"></i>
             </span>
             <span class="rp-ind__text"><b class="rp-ind__title"></b><small class="rp-ind__sub"></small></span>
-            <span class="rp-ind__actions"></span>`;
+            <span class="rp-ind__actions"></span>
+            <div class="rp-ind__more" id="rp-ind-more" aria-live="off" hidden><pre tabindex="0"></pre><p></p></div>`;
         document.body.append(el);
         this.el = el;
+        this.follow();
         return el;
+    }
+
+    /** A long message makes the input field grow: the bar moves up with it instead of covering the text. */
+    follow() {
+        const form = document.getElementById('send_form') || document.getElementById('form_sheld');
+        if (!form || this.watcher || typeof ResizeObserver === 'undefined') return;
+        this.watcher = new ResizeObserver(() => { if (this.el?.classList.contains('is-visible')) this.place(); });
+        this.watcher.observe(form);
     }
 
     place() {
@@ -398,6 +456,9 @@ export class Indicator {
      * @param {(left:number)=>string} [o.subFn] live subtitle while counting down
      * @param {{label:string, fn:()=>void, primary?:boolean}[]} [o.actions]
      * @param {number} [o.hideAfter]
+     * @param {string} [o.icon] the icon of the cause, instead of the cross
+     * @param {{text: string, note?: string}} [o.more] adds a "Details" button that unfolds this text
+     * @param {boolean} [o.sticky] stays until closed: background requests must not push it out
      * @param {boolean} [o.force] show even when the indicator is switched off (endless retries need a way out)
      */
     show(o) {
@@ -406,7 +467,15 @@ export class Indicator {
         const el = this.ensure();
         this.clearTimers();
         this.place();
+        this.sticky = Boolean(o.sticky);
         el.dataset.state = o.state;
+        el.classList.toggle('is-note', Boolean(o.sticky));
+        el.querySelector('.rp-ind__icon--bad').className = `fa-solid ${o.icon || 'fa-xmark'} rp-ind__icon rp-ind__icon--bad`;
+        const more = el.querySelector('.rp-ind__more');
+        more.hidden = true;
+        more.querySelector('pre').textContent = o.more?.text || '';
+        more.querySelector('p').textContent = o.more?.note || '';
+        more.querySelector('p').hidden = !o.more?.note;
         el.querySelector('.rp-ind__title').textContent = o.title;
         const sub = el.querySelector('.rp-ind__sub');
         sub.textContent = o.sub || '';
@@ -414,6 +483,20 @@ export class Indicator {
 
         const acts = el.querySelector('.rp-ind__actions');
         acts.innerHTML = '';
+        if (o.more?.text) {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'rp-ind__btn is-primary';
+            b.textContent = tr('iMore');
+            b.setAttribute('aria-controls', more.id);
+            b.setAttribute('aria-expanded', 'false');
+            b.addEventListener('click', () => {
+                more.hidden = !more.hidden;
+                b.textContent = tr(more.hidden ? 'iMore' : 'iLess');
+                b.setAttribute('aria-expanded', String(!more.hidden));
+            });
+            acts.append(b);
+        }
         for (const a of o.actions || []) {
             const b = document.createElement('button');
             b.type = 'button';
@@ -450,6 +533,7 @@ export class Indicator {
 
     hide() {
         this.clearTimers();
+        this.sticky = false;
         this.el?.classList.remove('is-visible');
     }
 

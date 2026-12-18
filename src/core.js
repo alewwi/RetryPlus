@@ -45,15 +45,41 @@ export function shouldRetryKind(kind, settings) {
     return Boolean(settings[group]);
 }
 
+// The cause is named so clearly that it decides everything: the same request will fail again, whatever
+// status a proxy wrapped it in. The names are ids of explanations (explain.js, i18n.js).
+const SURE_CAUSES = [
+    ['csrf', /invalid csrf token/i], // not just "csrf": many error pages carry such a <meta> tag
+    ['key', /ERR_INVALID_CHAR|invalid character in header|ISO-8859-1 code point|Cannot convert argument to a ByteString/i],
+    ['prefill', /does not support (?:assistant )?(?:message )?prefill|(?:ending|ends|end) with (?:a |an )?(?:model|assistant)\b|must end with (?:a |an )?user|(?:last|final) (?:message|turn|content)\b.{0,30}(?:must|should|has to)\b.{0,40}\buser\b/i],
+    ['thoughts', /reasoning_content\b.{0,80}passed back|thought_?signature/i],
+    ['thinking', /thinking[\s_]level\b.{0,60}not supported|thinking_budget and thinking_level|always engages in thinking|reasoning is mandatory|only works in thinking mode|不支持关闭思考/i],
+    ['streamon', /only (?:streaming requests|supports? stream)|stream must be (?:set to )?true|set stream(?: parameter)? to true|streaming is (?:required|strongly recommended)/i],
+    ['noclient', /role-?play frontend|only available for coding agents/i],
+    ['symbols', /forbidden control characters/i],
+    ['blank', /must contain non-?whitespace|(?:trailing|ending) (?:with )?whitespace|(?:contents?|messages?) (?:is|are) (?:required|not specified)|(?:content|text|messages?|parts?)\b.{0,30}(?:must not|cannot|can't|should not) be empty|must (?:be|have) non-?empty/i],
+    ['privacy', /matching your (?:data policy|guardrail)|guardrail restrictions and data policy/i],
+    ['feature', /does not support (?:one or more|images?\b|vision|tools?\b|function|response_format)|role '?\w+'? is not supported|"name" is not supported|system messages are only supported at|no endpoints found that support|function call turn comes/i],
+    ['group', /无权访问.{0,20}分组|所属专属分组/],
+];
+
+/** @returns {string|null} id of the explanation */
+export function sureCause(text) {
+    const s = String(text || '');
+    return SURE_CAUSES.find(([, re]) => re.test(s))?.[0] ?? null;
+}
+
+// A proxy whose own database fell over: the text may mention quota or access, but the user has nothing to do with it.
+const PROXY_DB_RE = /too many clients already|database error|failed to connect to .{0,80}\bdatabase=/i;
+
 // Retrying cannot help: no money left, a banned account, a prompt over the context limit.
 // Checked first, because some of these come with "retryable" statuses (502, 429) from proxy pools,
 // and a ban message also says "Prohibited Use Policy".
-const FATAL_RE = /insufficient[\s_-]?(?:user[\s_-]?)?(?:quota|balance|credits?|funds)|余额不足|额度不足|not enough (?:quota|balance|credits?)|quota to pre-consume|exceeds your available credits|payment required|upstream_balance|account restrictions|\(PUP\)|account (?:has been |was |is )?(?:suspended|banned|disabled|deactivated)|not available to this account|input token count exceeds|maximum context length|context[\s_-]?length[\s_-]?exceeded|prompt is too long|model[\s_-]?not[\s_-]?found|no available channel for model|no usable channel|暂无支持模型|下没有模型|not available in group|not supported by any configured account|unknown model|requested entity was not found|resource not found|model \S+ (?:does not exist|is not supported)/i;
+const FATAL_RE = /insufficient[\s_-]?(?:(?:user|account)[\s_-]?)?(?:quota|balance|credits?|funds)|余额不足|额度不足|not enough (?:quota|balance|credits?)|quota to pre-consume|exceeds your available credits|payment required|upstream_balance|account restrictions|\(PUP\)|account (?:has been |was |is )?(?:suspended|banned|disabled|deactivated|flagged)|disabled in this account|TOS_VIOLATION|封禁|not available to this account|input token count exceeds|maximum context length|context[\s_-]?length[\s_-]?exceeded|prompt is too long|model[\s_-]?not[\s_-]?found|no available channel for model|no usable channel|暂无支持模型|下没有模型|not available in group|not supported by any configured account|unknown model|requested entity was not found|resource not found|unknown provider for model|no longer available to new users|not available for this group|model \S+ (?:does not exist|is not supported)/i;
 
 // Overloaded proxy pools and gateways. Worth another try whatever HTTP status they came with:
 // pools answer "All available accounts exhausted" with 403 or 400 as often as with 502.
 const RATE_RE = /all available accounts|no available accounts?|rate[\s_-]?limit|too many requests|concurrency limit|exhausted|retry later/i;
-const BUSY_RE = /no available channel|upstream (?:service|request|access)|temporarily unavailable|currently unavailable|model is unavailable|high demand|overload|负载|暂无|bad_response_status_code|gateway time-?out|bad gateway|service unavailable|timed? ?out|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|socket hang up|try again later/i;
+const BUSY_RE = /no available channel|upstream (?:service|request|access)|temporarily unavailable|currently unavailable|model is unavailable|high demand|overload|负载|暂无|bad_response_status_code|gateway time-?out|bad gateway|service unavailable|timed? ?out|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|socket hang up|try again later|user account is not active|upstream account error|no healthy provider|cannot be represented by this/i;
 
 // Censorship / safety blocks. Matched against error texts only, never against the story itself.
 const CENSOR_CI = /prohibited|prompt (?:was )?blocked|response (?:was )?blocked|blocked (?:due to|by|for)|blocked request|block_?reason|content[\s_-]?filter|content[\s_-]?policy|content[\s_-]?management|content safety|sensitive words|inappropriate content|content exists risk|recitation|blocklist|moderation|flagged|safety (?:reasons?|filters?|system|block)|harm_category|image_safety|refus(?:ed|al) to/i;
@@ -107,7 +133,8 @@ export function classifyErrorText(text, phrases = []) {
     if (!text) return null;
     const s = String(text);
     if (matchesCustom(s, phrases)) return 'custom';
-    if (FATAL_RE.test(s)) return 'fatal';
+    if (PROXY_DB_RE.test(s)) return 'server';
+    if (sureCause(s) || FATAL_RE.test(s)) return 'fatal';
     if (CENSOR_CI.test(s) || CENSOR_CS.test(s)) return 'censor';
     if (EMPTY_RE.test(s)) return 'empty';
     if (RATE_RE.test(s)) return 'rate';
@@ -149,6 +176,40 @@ export function isOpaqueError(bodyText) {
     const info = payloadOf(bodyText);
     if (!info?.error || info.errorCode) return false;
     return info.error === 'error' || statusFromReason(info.error) === 'unknown';
+}
+
+/**
+ * "Limit for today is used up": waiting a minute will not help. Takes the whole error body, because
+ * Gemini names the day only in its details ("quotaId": "GenerateRequestsPerDay...").
+ * A text that also speaks of minutes is not clear enough, so it stays an ordinary limit.
+ */
+export function isDailyLimit(bodyText) {
+    const s = String(bodyText || '');
+    if (/PerDay/.test(s)) return true;
+    return /\bper[\s_-]day\b|\(RPD\)|\(TPD\)|\bdaily (?:\w+ ){0,2}(?:limit|quota|allowance)/i.test(s)
+        && !/\bper[\s_-]min(?:ute)?\b|PerMinute|\(RPM\)|\(TPM\)/i.test(s);
+}
+
+/** Gemini's way to say "this model is not free at all": not a limit that comes back tomorrow. */
+export function isNoFreeTier(bodyText) {
+    return /free_?tier/i.test(String(bodyText || '')) && /\blimit: 0(?![\d.])/.test(String(bodyText || ''));
+}
+
+const LONG_RESET_MS = 10 * 60_000;
+
+/** "Your quota will reset after 9h4m38s": a wait too long for retries. @returns {number} ms, 0 when there is none */
+export function longReset(bodyText) {
+    const m = /(?:retryDelay\\?"\s*:\s*\\?"|(?:resets? (?:after|in)|(?:re)?try(?: again)? (?:after|in)) )((?:\d+(?:\.\d+)?\s*(?:days?|d|hours?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])\s*)+)/i.exec(String(bodyText || ''));
+    if (!m) return 0;
+    const UNIT = { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1000 };
+    let ms = 0;
+    for (const [, num, unit] of m[1].matchAll(/(\d+(?:\.\d+)?)\s*([dhms])/gi)) ms += Number(num) * UNIT[unit.toLowerCase()];
+    return ms >= LONG_RESET_MS ? ms : 0;
+}
+
+/** The limit will not come back soon: on the user's own key every further try is wasted. */
+export function isLongLimit(bodyText) {
+    return isDailyLimit(bodyText) || isNoFreeTier(bodyText) || longReset(bodyText) > 0;
 }
 
 function partsText(content) {
@@ -300,7 +361,7 @@ const REASON_CODE = {
 };
 
 /** An HTTP status from a bare reason phrase; 'unknown' for SillyTavern's "Unknown error occurred". */
-function statusFromReason(text) {
+export function statusFromReason(text) {
     const t = String(text || '').trim().toLowerCase();
     if (t === 'unknown error occurred') return 'unknown';
     return REASON_CODE[t] ?? null;
@@ -360,12 +421,15 @@ export class StreamWatcher {
         this.custom = null;
         this.events = 0;
         this.rawHead = '';
+        this.lastRaw = ''; // the last event as it came, or the one that carried the error
         this.tail = '';
     }
 
     get hasContent() { return this.contentChars > 0 || this.tool; }
     get hasReasoning() { return this.reasoningChars > 0; }
     get terminated() { return this.done || this.finish !== null; }
+    /** The text of the failure for "Details": what the provider really sent. */
+    get raw() { return this.lastRaw || this.rawHead; }
 
     /** @param {Uint8Array|string} chunk */
     feed(chunk) {
@@ -402,6 +466,7 @@ export class StreamWatcher {
         let parsed;
         try { parsed = JSON.parse(data); } catch { return; }
         const info = inspectPayload(parsed);
+        if (info.error || info.block || !(this.error || this.block || this.finish)) this.lastRaw = data;
         if (info.error) {
             this.error = info.error;
             this.errorCode = info.errorCode;

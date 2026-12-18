@@ -2,7 +2,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRetryFetch, attemptsFor, UNLIMITED_MIN_DELAY_MS, OPAQUE_MAX_RETRIES } from '../src/retry-fetch.js';
-import { computeDelay, judgeJson, classifyHttpError, StreamWatcher, isGenerationUrl, parseRetryAfter, retryAfterFromText, parseCustomPhrases, classifyErrorText, inspectPayload } from '../src/core.js';
+import { isLongLimit, longReset, computeDelay, judgeJson, classifyHttpError, StreamWatcher, isGenerationUrl, parseRetryAfter, retryAfterFromText, parseCustomPhrases, classifyErrorText, inspectPayload, isDailyLimit } from '../src/core.js';
+import { explainFailure, rawReport } from '../src/explain.js';
+import { _strings } from '../src/i18n.js';
 
 const GEN = '/api/backends/chat-completions/generate';
 const enc = new TextEncoder();
@@ -69,7 +71,7 @@ function setup(replies, settings = {}, extra = {}) {
     const s = { ...base, ...settings };
     const events = {};
     for (const name of ['onAttempt', 'onRetry', 'onRecovered', 'onGiveUp', 'onCut', 'onPass', 'onStreamDone', 'onAbort']) {
-        events[name] = (job, info) => log.push({ name, kind: info?.kind, attempt: job.attempt });
+        events[name] = (job, info) => log.push({ name, kind: info?.kind, attempt: job.attempt, why: info?.kind && explainFailure(info).id, raw: info?.raw });
     }
     const f = createRetryFetch(server.fetchFn, { getSettings: () => s, events, ...extra });
     return { f, calls: server.calls, log, s };
@@ -752,4 +754,225 @@ test('a complete reply whose connection stays open is not a stall', async () => 
         assert.ok(!log.some(e => e.name === 'onCut'), JSON.stringify(steps).slice(0, 80));
         assert.equal(log.filter(e => e.name === 'onStreamDone').length, 1);
     }
+});
+
+/* ---------- explanations ---------- */
+
+const errBody = (message, extra = {}) => JSON.stringify({ error: { message, ...extra } });
+/** Classify like the wrapper does, then explain. */
+const why = (status, raw, extra = {}) => explainFailure({ kind: classifyHttpError(status, raw), status, raw, stream: true, ...extra });
+
+test('real errors are explained by their cause', () => {
+    const cases = [
+        ['key', 401, errBody('Invalid token (request id: 123)')],
+        ['key', 400, errBody('Incorrect API key provided: sk-abc.', { code: 'invalid_api_key' })],
+        ['key', 400, errBody('API key not valid. Please pass a valid API key.', { code: 400, status: 'INVALID_ARGUMENT' })],
+        ['key', 400, JSON.stringify({ type: 'error', error: { type: 'authentication_error', message: 'invalid x-api-key' } })],
+        ['key', 400, errBody('No auth credentials found', { code: 401 })],
+        ['balance', 403, errBody('用户额度不足, 剩余额度: ¥-0.07', { code: 'insufficient_user_quota' })],
+        ['balance', 502, errBody('Insufficient user quota, remaining quota: $-0.10')],
+        ['balance', 402, errBody("This request's maximum cost exceeds your available credits. Add credits, or lower max_tokens.")],
+        ['balance', 400, errBody('Your credit balance is too low to access the Anthropic API.', { type: 'invalid_request_error' })],
+        ['balance', 403, errBody('Not enough quota to pre-consume for this request: ¥0.004 remaining')],
+        ['ban', 400, errBody('Request is blocked due to the account restrictions for Prohibited Use Policy (PUP) violations.')],
+        ['ban', 403, errBody("Permission denied: Consumer 'api_key:x' has been suspended.", { code: 403 })],
+        ['ban', 403, errBody('This organization has been disabled.')],
+        ['region', 400, errBody('User location is not supported for the API use.', { code: 400, status: 'FAILED_PRECONDITION' })],
+        ['region', 403, errBody('Country, region, or territory not supported', { code: 'unsupported_country_region_territory' })],
+        ['model', 503, errBody('当前分组暂无支持模型 gemini-x 的线路')],
+        ['model', 503, errBody('No available channel for model gemini-x under group default (distributor)', { code: 'model_not_found' })],
+        ['model', 404, errBody('The model `gpt-x` does not exist or you do not have access to it.')],
+        ['model', 404, errBody('No endpoints found for google/gemini-x.', { code: 404 })],
+        ['context', 400, errBody("This model's maximum context length is 8192 tokens. However, you requested 9000 tokens.")],
+        ['context', 400, errBody('input length and `max_tokens` exceed context limit: 190000 + 20000 > 200000')],
+        ['context', 500, errBody('Request contains an invalid argument: input token count exceeds the maximum number of tokens allowed 131072')],
+        ['param', 400, errBody('temperature: Input should be less than or equal to 1, got 1.1')],
+        ['param', 400, errBody("Unsupported parameter: 'top_p' is not supported with this model.", { param: 'top_p' })],
+        ['param', 400, errBody('max_tokens is too large: 100000. This model supports at most 8192 completion tokens.')],
+        ['param', 400, errBody('Invalid value.', { param: 'stop' })],
+        ['prefill', 400, errBody('This model does not support assistant message prefill. The conversation must end with a user message.')],
+        ['forbidden', 403, errBody('Management key does not have permission for this request')],
+        ['project', 403, errBody('Generative Language API has not been used in project 1 before or it is disabled.')],
+        ['project', 403, errBody('Permission denied on resource project demo.', { status: 'PERMISSION_DENIED' })],
+        ['project', 500, errBody("Proxy error: Failed to discover project ID: Could not find 'cloudaicompanionProject'")],
+        ['verify', 403, errBody('Verify your account to continue.', { status: 'PERMISSION_DENIED' })],
+        ['verify', 502, errBody('Verify your account to continue.')],
+        ['ban', 403, errBody('This service has been disabled in this account for violation of Terms of Service.')],
+        ['ban', 403, errBody('用户已被封禁')],
+        ['ban', 403, errBody('Your account has been flagged for suspicious activity.')],
+        ['balance', 403, errBody('Insufficient account balance', { code: 'bad_response_status_code' })],
+        ['region', 403, errBody('Your account is not eligible, because it is not currently available in your location.')],
+        ['region', 403, errBody('Access requires an eligible paid billing account in a supported region.')],
+        ['model', 400, errBody('unknown provider for model demo-1')],
+        ['model', 400, errBody('The supported API model names are demo-1 or demo-2, but you passed demo-3.')],
+        ['model', 404, errBody('This model models/demo-1 is no longer available to new users.')],
+        ['context', 400, errBody('The sum of prompt length (8425), query length (0) should not exceed max_num_tokens (8192)')],
+        ['prefill', 400, errBody('Requests ending with a model turn are not supported.')],
+        ['prefill', 502, errBody('contents[26]: requests ending with a model turn are not supported by Gemini')],
+        ['prefill', 400, errBody('last message must be user')],
+        ['thoughts', 400, errBody('The reasoning_content in the thinking mode must be passed back to the API.')],
+        ['thinking', 400, errBody('Thinking level MINIMAL is not supported for this model.')],
+        ['thinking', 400, errBody('thinking_budget and thinking_level are not supported together.')],
+        ['thinking', 400, errBody('Invalid value for reasoning_effort')],
+        ['penalty', 400, errBody('Penalty is not enabled for this model')],
+        ['both', 400, errBody('temperature and top_p cannot both be specified for this model. Please use only one.')],
+        ['streamon', 502, errBody('Upstream request failed: Only streaming requests are supported. Set stream to true.')],
+        ['noclient', 400, errBody('role-play frontend requests (SillyTavern and similar presets) are not supported on this channel')],
+        ['symbols', 400, errBody('contents[0].parts[0].text exceeds size or contains forbidden control characters')],
+        ['blank', 400, errBody('messages: text content blocks must contain non-whitespace text')],
+        ['blank', 400, errBody('messages: final assistant content cannot end with trailing whitespace')],
+        ['blank', 400, errBody('all messages must have non-empty content')],
+        ['privacy', 404, errBody('No endpoints found matching your data policy (Free model publication).')],
+        ['feature', 400, errBody('Model does not support one or more capabilities in your request (images, PDF, tools).')],
+        ['feature', 404, errBody('No endpoints found that support tool use.')],
+        ['group', 403, errBody('API Key 所属专属分组不再允许当前用户使用', { code: 'bad_response_status_code' })],
+        ['csrf', 403, '<pre>ForbiddenError: Invalid CSRF token. Please refresh the page and try again.</pre>'],
+        ['key', 502, errBody('Invalid character in header content ["Authorization"]', { code: 'ERR_INVALID_CHAR' })],
+        ['upstream', 502, errBody('Upstream access forbidden, please contact administrator')],
+        ['upstream', 403, errBody('User account is not active')],
+        ['server', 403, errBody('insufficient quota check: failed to connect to user=demo database=demo: too many clients already')],
+        ['link', 502, errBody('request to https://api.invalid failed, reason: read ECONNRESET')],
+        ['link', 500, errBody('HTTPSConnectionPool: Max retries exceeded with url: /v1')],
+        ['terms', 403, errBody('The request is prohibited due to a violation of provider Terms Of Service.')],
+        ['nofree', 429, errBody('Quota exceeded for metric: generate_content_free_tier_requests, limit: 0, model: demo-pro')],
+        ['reset', 429, errBody('Individual quota reached. Resets in 41h48m27s.')],
+        ['rate', 429, errBody('Quota exceeded for metric: generate_content_free_tier_requests, limit: 10. Please retry in 34s.')],
+        ['notfound', 404, '<html>404 page not found</html>'],
+        ['refused', 400, errBody('Invalid request parameter', { type: 'invalid_request_error' })],
+        ['pool', 403, errBody('All available accounts exhausted')],
+        ['pool', 429, errBody('All available accounts are currently rate-limited. Please retry later.')],
+        ['rate', 429, errBody('Upstream rate limit exceeded, please retry later')],
+        ['server', 503, errBody('The model is overloaded. Please try again later.')],
+        ['offline', 502, errBody('Connection refused: request to http://127.0.0.1:5000/v1 failed, reason: connect ECONNREFUSED')],
+        ['censor', 400, errBody('Response was blocked due to PROHIBITED_CONTENT')],
+    ];
+    for (const [id, status, raw] of cases) assert.equal(why(status, raw).id, id, `${status} ${raw}`);
+    assert.deepEqual(why(400, errBody('temperature: Input should be less than 1')).args, ['temperature']);
+});
+
+test('what cannot be fixed by a repeat is not repeated, whatever the status; what can, is', () => {
+    const kind = (status, message, extra) => classifyHttpError(status, errBody(message, extra));
+    assert.equal(kind(502, 'Requests ending with a model turn are not supported.'), 'fatal');
+    assert.equal(kind(502, 'Only streaming requests are supported.'), 'fatal');
+    assert.equal(kind(403, 'Insufficient account balance', { code: 'bad_response_status_code' }), 'fatal');
+    assert.equal(kind(403, 'User account is not active'), 'server');
+    assert.equal(kind(403, 'failed to connect to user=demo database=demo: too many clients already'), 'server');
+    assert.equal(kind(502, 'empty response from upstream'), 'empty');
+});
+
+test('an error page is not read as its markup', () => {
+    const page = (title) => `<!DOCTYPE html><html><head><meta name="csrf-token" content="x"><title>${title}</title></head><body>${title}</body></html>`;
+    assert.equal(classifyHttpError(502, page('502 Bad Gateway')), 'server');
+    assert.equal(why(403, page('Just a moment...')).id, 'forbidden');
+    assert.equal(why(404, page('404 Not Found')).id, 'notfound');
+    assert.equal(why(403, page('ForbiddenError: Invalid CSRF token. Please refresh the page and try again.')).id, 'csrf');
+    // The address of a site instead of its API: a page arrives where a reply should be
+    assert.equal(explainFailure({ kind: 'empty', status: 200, raw: page('Welcome') }).id, 'notfound');
+    assert.equal(explainFailure({ kind: 'empty', status: 200, raw: '{"choices":[]}' }).id, 'empty');
+});
+
+test('a penalty that is off at 1 is not sent to 0', () => {
+    assert.equal(why(400, errBody('repetition_penalty must be at least 1')).id, 'param');
+    assert.equal(why(400, errBody('frequency_penalty is not supported')).id, 'penalty');
+});
+
+test('a limit that comes back late', () => {
+    // The time may sit next to the message, not in it
+    assert.equal(longReset('"retryDelay": "34478s"'), 34_478_000);
+    const aside = JSON.stringify({ error: { message: 'Quota exceeded.', details: [{ retryDelay: '34478s' }] } });
+    assert.equal(explainFailure({ kind: 'fatal', status: 429, raw: aside }).id, 'reset');
+    assert.equal(longReset('Your quota will reset after 9h4m38s.'), ((9 * 60 + 4) * 60 + 38) * 1000);
+    assert.equal(longReset('Resets in 2 days'), 172_800_000);
+    assert.equal(longReset('Please retry in 34.07s'), 0);
+    assert.equal(longReset('Please try again in 350ms'), 0);
+    assert.equal(longReset('Please try again in 5 months'), 0);
+    assert.equal(longReset(null), 0);
+    assert.equal(isLongLimit('free_tier_requests, limit: 0, model: demo'), true);
+    assert.equal(isLongLimit('free_tier_requests, limit: 0.5'), false);
+});
+
+test('an unclear error is never given a made-up cause', () => {
+    assert.equal(explainFailure({ kind: 'server', status: 500, raw: '{"error":true}' }).id, 'unknown');
+    assert.equal(explainFailure({ kind: 'fatal', status: 400, raw: '' }).id, 'unknown');
+    assert.equal(explainFailure({ kind: 'fatal', raw: 'null' }).id, 'unknown');
+    assert.equal(why(400, '{"error":{}}').id, 'unknown');
+    assert.equal(why(400, '{"error": null}').id, 'unknown');
+    assert.equal(explainFailure({}).id, 'unknown');
+    assert.equal(explainFailure(undefined).id, 'unknown');
+    // Banned words are about the text, not about the account
+    assert.notEqual(why(400, errBody('The user prompt contains banned words')).id, 'ban');
+    // A long answer that echoes the request names every setting
+    assert.equal(why(400, errBody('Bad things happened. ' + 'x '.repeat(400) + ' temperature')).id, 'refused');
+});
+
+test('without streaming SillyTavern passes on only the status words: said openly', () => {
+    const short = (message) => explainFailure({ ...judgeJson({ error: { message } }), status: 200, raw: errBody(message), stream: false });
+    assert.deepEqual([short('Unauthorized').id, short('Unauthorized').partial], ['key', true]);
+    assert.deepEqual([short('Payment Required').id, short('Forbidden').id, short('Not Found').id], ['balance', 'forbidden', 'notfound']);
+    assert.deepEqual([short('Bad Request').id, short('Bad Request').partial], ['refused', true]);
+    assert.equal(explainFailure({ kind: 'fatal', status: 400, statusText: 'Unauthorized', raw: '', stream: true }).id, 'key');
+    assert.equal(explainFailure({ kind: 'fatal', status: 200, raw: JSON.stringify({ error: { message: 'Too Many Requests' }, quota_error: true }) }).id, 'balance');
+});
+
+test('"Details" shows the untouched error', () => {
+    const raw = errBody('temperature: bad', { type: 'invalid_request_error' });
+    const report = rawReport({ status: 400, statusText: 'Bad Request', raw });
+    assert.ok(report.startsWith('HTTP 400 Bad Request'));
+    assert.deepEqual(JSON.parse(report.slice(report.indexOf('{'))), JSON.parse(raw));
+    assert.equal(rawReport({ status: 502, raw: '<html>Bad gateway</html>' }), 'HTTP 502' + String.fromCharCode(10) + '<html>Bad gateway</html>');
+    assert.equal(rawReport({ detail: 'Failed to fetch' }), 'Failed to fetch');
+    assert.ok(rawReport({ raw: 'x'.repeat(50_000) }).length < 5000);
+});
+
+test('every explanation has a title and an advice in both languages', () => {
+    const ids = (lang) => Object.keys(_strings[lang]).filter(k => k.startsWith('x_')).sort();
+    assert.deepEqual(ids('ru'), ids('en'));
+    for (const lang of ['ru', 'en']) {
+        for (const id of ids(lang)) assert.ok(_strings[lang][id.replace(/_tip$/, '')] && _strings[lang][id.replace(/(_tip)?$/, '_tip')], `${lang} ${id}`);
+    }
+    assert.deepEqual(Object.keys(_strings.ru).sort(), Object.keys(_strings.en).sort());
+});
+
+const DAILY = { error: { code: 429, message: 'You exceeded your current quota, please check your plan and billing details. Please retry in 34s.', status: 'RESOURCE_EXHAUSTED', details: [{ violations: [{ quotaId: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier' }] }] } };
+
+test('the limit for today: no waste of tries on your own key, but a proxy may have another one', async () => {
+    const ok = json({ choices: [{ message: { content: 'Ответ пришёл с другого ключа.' }, finish_reason: 'stop' }] });
+    const send = (extra) => ({ method: 'POST', body: JSON.stringify({ type: 'normal', stream: false, messages: [], ...extra }) });
+
+    const own = setup([json(DAILY, 429), ok]);
+    assert.equal((await own.f(GEN, send({ chat_completion_source: 'makersuite' }))).status, 429);
+    assert.equal(own.calls.length, 1);
+    assert.equal(own.log.at(-1).name, 'onPass');
+    assert.equal(own.log.at(-1).why, 'daily');
+
+    for (const proxied of [{ chat_completion_source: 'custom' }, { chat_completion_source: 'makersuite', reverse_proxy: 'http://proxy.invalid' }, {}]) {
+        const p = setup([json({ error: { ...DAILY.error, message: 'quota' } }, 429), ok]);
+        assert.equal((await p.f(GEN, send(proxied))).status, 200);
+        assert.equal(p.calls.length, 2, JSON.stringify(proxied));
+    }
+    assert.equal(isDailyLimit(errBody('Rate limit exceeded: free-models-per-day. Add 10 credits')), true);
+    assert.equal(isDailyLimit(errBody('Limit: 10 requests per minute, 500 per day')), false, 'not clear which one');
+    assert.equal(isDailyLimit(errBody('Rate limit reached on requests per min (RPM): Limit 3')), false);
+});
+
+test('the failure carries its raw text from every path', async () => {
+    const seen = async (replies, settings = {}, body = req()) => { const s = setup(replies, { retries: 1, ...settings }); await s.f(GEN, body).then(r => r.text()).catch(() => null); await new Promise(r => setTimeout(r, 20)); return s.log.findLast(x => x.why); };
+    const streamReq = { method: 'POST', body: JSON.stringify({ type: 'normal', stream: true, messages: [] }) };
+
+    const http = await seen([json({ error: { message: 'temperature: too big' } }, 400)]);
+    assert.deepEqual([http.why, JSON.parse(http.raw).error.message], ['param', 'temperature: too big']);
+
+    const inStream = await seen([stream([sseLine({ error: { message: 'Invalid API key' } })])], {}, streamReq);
+    assert.deepEqual([inStream.why, JSON.parse(inStream.raw).error.message], ['key', 'Invalid API key']);
+
+    const blocked = await seen([stream([sseLine({ promptFeedback: { blockReason: 'PROHIBITED_CONTENT' } }), sseLine({ usageMetadata: {} })])], {}, streamReq);
+    assert.equal(blocked.why, 'censor');
+    assert.match(blocked.raw, /PROHIBITED_CONTENT/);
+
+    // A broken-off reply: the story itself never gets into "Details"
+    const cut = await seen([stream([sseLine(delta('Секретный кусок истории'))])], {}, streamReq);
+    assert.deepEqual([cut.name, cut.why, cut.raw], ['onCut', 'cut', '']);
+
+    assert.equal((await seen(['NETWORK'])).why, 'network');
+    assert.equal((await seen([stream(['ERROR'])], {}, streamReq)).why, 'broken', 'the server had answered: SillyTavern is alive');
 });
