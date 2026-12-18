@@ -56,19 +56,11 @@ const events = {
     onRetry(job, failure, delay) {
         log(`attempt ${job.attempt} failed:`, failure.kind, failure.detail, `→ retry in ${delay} ms`);
         journal.fail(job, failure);
-        indicator.show({
-            state: 'wait',
-            title: job.maxAttempts === Infinity
-                ? tr('iRetryNoLimit', capital(tr(failure.kind)), job.attempt + 1)
-                : tr('iRetry', capital(tr(failure.kind)), job.attempt + 1, job.maxAttempts),
-            countdownMs: delay,
-            subFn: (left) => (left > 0 ? tr('iIn', left) : tr('iNow')),
-            actions: [{ label: tr('iStop'), fn: () => { job.cancel(); indicator.hide(); } }],
-            force: job.maxAttempts === Infinity,
-        });
+        if (delay > 0) showRetry(job, failure.kind, job.attempt + 1, delay);
     },
-    onAttempt(job) {
+    onAttempt(job, failure) {
         log(`attempt ${job.attempt} of ${job.maxAttempts}`);
+        showRetry(job, failure.kind, job.attempt, 0);
     },
     onRecovered(job) {
         log(`recovered on attempt ${job.attempt}`);
@@ -102,6 +94,22 @@ const events = {
         handleCut(info);
     },
 };
+
+/** The bar of a retry: a countdown with "Now", or "trying…" while the request is on its way (delay 0). */
+function showRetry(job, kind, attempt, delay) {
+    const stop = { label: tr('iStop'), fn: () => { job.cancel(); indicator.hide(); } };
+    indicator.show({
+        state: 'wait',
+        title: job.maxAttempts === Infinity
+            ? tr('iRetryNoLimit', capital(tr(kind)), attempt)
+            : tr('iRetry', capital(tr(kind)), attempt, job.maxAttempts),
+        ...(delay > 0
+            ? { countdownMs: delay, subFn: (left) => (left > 0 ? tr('iIn', left) : tr('iNow')) }
+            : { sub: tr('iNow') }),
+        actions: delay > 0 ? [{ label: tr('iGoNow'), fn: () => job.retryNow(), primary: true }, stop] : [stop],
+        force: job.maxAttempts === Infinity,
+    });
+}
 
 function capital(s) { return s ? s[0].toUpperCase() + s.slice(1) : s; }
 
@@ -204,19 +212,24 @@ function handleCut(info) {
     }
     const action = s.cutAction;
     const wait = 3000;
+    const start = () => {
+        clearTimeout(cutPending);
+        cutPending = null;
+        indicator.hide();
+        run(action);
+    };
     indicator.show({
         state: 'cut',
         title: tr('iCut', reason),
         countdownMs: wait,
         subFn: (left) => tr(action === 'continue' ? 'iCutContinue' : 'iCutSwipe', left),
-        actions: [{ label: tr('iCancel'), fn: () => dropPendingCut() }],
+        actions: [
+            { label: tr('iGoNow'), fn: start, primary: true },
+            { label: tr('iCancel'), fn: () => dropPendingCut() },
+        ],
         force: true, // it is about to change the chat: always leave a way to cancel
     });
-    cutPending = setTimeout(() => {
-        cutPending = null;
-        indicator.hide();
-        run(action);
-    }, wait);
+    cutPending = setTimeout(start, wait);
 }
 
 /* ---------- patch fetch once ---------- */

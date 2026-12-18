@@ -918,6 +918,11 @@ body.no-blur #rp-indicator {
     transition-timing-function: var(--rp-ease);
 }
 
+#rp-indicator .rp-ind__btn.is-primary {
+    font-weight: 600;
+    background: color-mix(in oklab, var(--rp-state, var(--rp-accent)) 20%, transparent);
+}
+
 @media (hover: hover) {
     #rp-indicator .rp-ind__btn:hover {
         background: color-mix(in oklab, var(--rp-state, var(--rp-accent)) 26%, transparent);

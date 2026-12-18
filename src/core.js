@@ -353,6 +353,7 @@ export class StreamWatcher {
         this.tool = false;
         this.finish = null;
         this.done = false;
+        this.sawDone = false; // the literal [DONE]: nothing can follow it
         this.error = null;
         this.errorCode = null;
         this.block = null;
@@ -397,7 +398,7 @@ export class StreamWatcher {
         }
         data = data.replace(/\n$/, '');
         this.events++;
-        if (data.trim() === '[DONE]') { this.done = true; return; }
+        if (data.trim() === '[DONE]') { this.done = this.sawDone = true; return; }
         let parsed;
         try { parsed = JSON.parse(data); } catch { return; }
         const info = inspectPayload(parsed);
@@ -459,15 +460,46 @@ export function parseRetryAfter(value, now = Date.now()) {
 }
 
 /**
+ * The pause a provider asks for inside the error itself: SillyTavern does not pass the Retry-After
+ * header on, but Gemini ("retryDelay": "34s", "Please retry in 34.07s") and OpenAI-style APIs
+ * ("Please try again in 1m20s") also write it in the body.
+ * @returns {number|null} ms
+ */
+export function retryAfterFromText(text) {
+    if (!text) return null;
+    const m = /(?:retryDelay\\?"\s*:\s*\\?"|(?:re)?try(?: again)? (?:in|after) )((?:\d+(?:\.\d+)?\s*(?:ms|milliseconds?|hours?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])\s*)+)/i.exec(String(text));
+    if (!m) return null;
+    let ms = 0;
+    for (const [, num, unit] of m[1].matchAll(/(\d+(?:\.\d+)?)\s*(ms|milli|h|m|s)/gi)) {
+        const u = unit.toLowerCase();
+        ms += Number(num) * (u === 'ms' || u === 'milli' ? 1 : u === 'h' ? 3_600_000 : u === 'm' ? 60_000 : 1000);
+    }
+    return Math.ceil(ms);
+}
+
+// The server is alive and answered at once: waiting changes nothing, so try again right away.
+const INSTANT_KINDS = new Set(['empty', 'censor', 'short']);
+const INSTANT_TRIES = 3; // after that at least a second, not to run into the request limit
+const MIN_POLITE_MS = 1000;
+const MAX_ASKED_MS = 120_000;
+const GROWTH_CAP_MS = 15_000;
+const RATE_GROWTH_CAP_MS = 60_000; // request limits are mostly counted per minute
+
+/**
  * Delay before the next attempt.
  * @param {string} kind failure kind
  * @param {number} failedAttempt 1 for the first failed try
+ * @param {number|null} retryAfterMs the pause the server asked for: used as is, it never grows
  */
 export function computeDelay(kind, failedAttempt, settings, retryAfterMs = null) {
-    const cap = 120_000;
+    if (retryAfterMs !== null && retryAfterMs !== undefined) {
+        return Math.min(Math.max(Math.round(retryAfterMs), MIN_POLITE_MS), MAX_ASKED_MS);
+    }
+    if (INSTANT_KINDS.has(kind)) return failedAttempt <= INSTANT_TRIES ? 0 : MIN_POLITE_MS;
     let base = Math.max(0, Number(settings.delaySec) || 0) * 1000;
     if (kind === 'rate') base = Math.max(base, (Number(settings.rateDelaySec) || 0) * 1000);
-    if (retryAfterMs !== null && retryAfterMs !== undefined) base = Math.max(base, Math.min(retryAfterMs, cap));
-    const factor = settings.backoff ? Math.pow(1.5, Math.max(0, failedAttempt - 1)) : 1;
-    return Math.min(Math.round(base * factor), cap);
+    if (!settings.backoff) return Math.round(base);
+    // Growth stops at the cap; a longer pause set by the user is kept.
+    const cap = Math.max(base, kind === 'rate' ? RATE_GROWTH_CAP_MS : GROWTH_CAP_MS);
+    return Math.round(Math.min(base * Math.pow(1.5, Math.max(0, failedAttempt - 1)), cap));
 }

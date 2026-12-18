@@ -12,6 +12,7 @@ import {
     judgeJson,
     parseCustomPhrases,
     parseRetryAfter,
+    retryAfterFromText,
     shouldRetryKind,
 } from './core.js';
 
@@ -69,7 +70,8 @@ export function attemptsFor(retries) {
     return n === 0 ? Infinity : 1 + n;
 }
 
-function sleep(ms, signals) {
+/** @param {(wake: () => void) => void} [onWake] receives a function that ends the wait early */
+function sleep(ms, signals, onWake) {
     return new Promise((resolve, reject) => {
         const live = signals.filter(Boolean);
         if (live.some(s => s.aborted)) return reject(abortError());
@@ -77,6 +79,7 @@ function sleep(ms, signals) {
         const onAbort = () => { clearTimeout(timer); done(); reject(abortError()); };
         const timer = setTimeout(() => { done(); resolve(); }, ms);
         live.forEach(s => s.addEventListener('abort', onAbort, { once: true }));
+        onWake?.(() => { clearTimeout(timer); done(); resolve(); });
     });
 }
 
@@ -145,12 +148,14 @@ export function createRetryFetch(originalFetch, { getSettings, events = {}, curr
         };
         const cancelCtl = new AbortController();
         job.cancel = () => { job.cancelled = true; cancelCtl.abort(); };
+        let wake = null;
+        job.retryNow = () => wake?.(); // the "Now" button: skip the rest of the pause
         const target = isRequest ? input.url : input;
 
         let last = null;
         for (let attempt = 1; attempt <= job.maxAttempts; attempt++) {
             job.attempt = attempt;
-            if (attempt > 1) emit('onAttempt', job);
+            if (attempt > 1) emit('onAttempt', job, last);
             const s = getSettings() || settings;
             const result = await runAttempt(originalFetch, this, target, baseInit, body, userSignal, cancelCtl.signal, job, s, emit);
             if (result.ok) {
@@ -173,13 +178,15 @@ export function createRetryFetch(originalFetch, { getSettings, events = {}, curr
             job.nextAt = Date.now() + wait;
             emit('onRetry', job, result, wait);
             try {
-                await sleep(wait, [userSignal, cancelCtl.signal]);
+                await sleep(wait, [userSignal, cancelCtl.signal], (fn) => { wake = fn; });
             } catch {
                 if (userSignal?.aborted) {
                     emit('onAbort', job);
                     throw abortError(userSignal.reason);
                 }
                 break; // cancelled from the indicator: give up now
+            } finally {
+                wake = null;
             }
         }
 
@@ -247,7 +254,7 @@ async function runAttempt(originalFetch, self, target, baseInit, body, userSigna
                 status: res.status,
                 detail: shortDetail(`HTTP ${res.status}${msg ? ' · ' + msg : ''}`),
                 response: rebuild(res, text),
-                retryAfter: parseRetryAfter(res.headers.get('retry-after')),
+                retryAfter: parseRetryAfter(res.headers.get('retry-after')) ?? retryAfterFromText(text),
             };
         }
 
@@ -293,7 +300,8 @@ async function watchStream(res, ctx) {
             if (watcher.hasContent || watcher.hasReasoning) clearStart();
             if (watcher.hasContent && !failedEarly()) break;
             if (!holdReasoning && watcher.hasReasoning && !failedEarly()) break;
-            if (failedEarly()) {
+            // Failed, or over with nothing in it: some proxies keep the connection open after [DONE].
+            if (failedEarly() || watcher.done) {
                 reader.cancel().catch(() => { });
                 break;
             }
@@ -308,7 +316,7 @@ async function watchStream(res, ctx) {
         detach();
         const v = watcher.verdict(false);
         const kind = v.kind === 'ok' ? 'empty' : v.kind;
-        return { ok: false, kind, detail: shortDetail(v.detail), response: rebuild(res, concatBytes(held)) };
+        return { ok: false, kind, detail: shortDetail(v.detail), retryAfter: retryAfterFromText(watcher.error), response: rebuild(res, concatBytes(held)) };
     }
 
     // Phase 2: the answer is flowing. Pass it on and watch for a cut.
@@ -333,6 +341,14 @@ async function watchStream(res, ctx) {
         },
         async pull(controller) {
             if (finished) return;
+            if (watcher.sawDone) {
+                // The reply is complete. Waiting for a proxy that holds the line would look like a stall.
+                finish();
+                reader.cancel().catch(() => { });
+                controller.close();
+                report();
+                return;
+            }
             try {
                 // Count silence only while we are actually waiting on the network: SillyTavern's
                 // smooth streaming reads slowly on purpose, and that is not a stall.
@@ -357,6 +373,7 @@ async function watchStream(res, ctx) {
                 }
                 // Keep what already arrived: end the stream quietly, then report the cut.
                 try { controller.close(); } catch { /* already closed */ }
+                if (watcher.done) { report(); return; } // the reply had already ended by itself
                 report({
                     kind: timed === 'stall' ? 'stall' : 'network',
                     detail: timed === 'stall' ? `stream silent for ${s2.stallTimeoutSec} s` : (err?.message || String(err)),

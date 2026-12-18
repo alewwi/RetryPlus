@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRetryFetch, attemptsFor, UNLIMITED_MIN_DELAY_MS, OPAQUE_MAX_RETRIES } from '../src/retry-fetch.js';
-import { computeDelay, judgeJson, classifyHttpError, StreamWatcher, isGenerationUrl, parseRetryAfter, parseCustomPhrases, classifyErrorText, inspectPayload } from '../src/core.js';
+import { computeDelay, judgeJson, classifyHttpError, StreamWatcher, isGenerationUrl, parseRetryAfter, retryAfterFromText, parseCustomPhrases, classifyErrorText, inspectPayload } from '../src/core.js';
 
 const GEN = '/api/backends/chat-completions/generate';
 const enc = new TextEncoder();
@@ -43,6 +43,7 @@ function stream(steps, { headers = { 'content-type': 'text/event-stream' } } = {
                 }
                 controller.close();
             },
+            cancel() { clearTimeout(hangTimer); },
         });
         return new Response(body, { status: 200, headers });
     };
@@ -635,4 +636,120 @@ test('no "type" in the body: the request takes the kind of Tavern\'s own generat
         await res.text();
     }
     assert.deepEqual(jobs.map(j => [j.type, j.quiet]), [['normal', true], ['impersonate', false], ['normal', false], ['normal', false]]);
+});
+
+/* ---------- faster retries ---------- */
+
+test('computeDelay: empty and censored replies go right away, growth is capped', () => {
+    const s = { delaySec: 3, rateDelaySec: 10, backoff: true };
+    for (const kind of ['empty', 'censor', 'short']) {
+        assert.deepEqual([1, 2, 3, 4, 30].map(n => computeDelay(kind, n, s)), [0, 0, 0, 1000, 1000], kind);
+    }
+    assert.deepEqual([1, 2, 3, 4, 5, 6, 30].map(n => computeDelay('server', n, s)), [3000, 4500, 6750, 10125, 15000, 15000, 15000]);
+    assert.deepEqual([1, 2, 5, 6, 30].map(n => computeDelay('rate', n, s)), [10000, 15000, 50625, 60000, 60000]);
+    // A longer pause set by the user is never cut down.
+    assert.equal(computeDelay('server', 4, { ...s, delaySec: 40 }), 40000);
+    assert.equal(computeDelay('rate', 4, { ...s, rateDelaySec: 90 }), 90000);
+    assert.equal(computeDelay('server', 9, { ...s, backoff: false }), 3000);
+    assert.equal(computeDelay('server', 3, { ...s, delaySec: 0 }), 0);
+});
+
+test('computeDelay: the pause the server asks for is used as is', () => {
+    const s = { delaySec: 3, rateDelaySec: 10, backoff: true };
+    assert.deepEqual([1, 2, 6].map(n => computeDelay('rate', n, s, 30000)), [30000, 30000, 30000], 'never grows');
+    assert.equal(computeDelay('rate', 1, s, 4000), 4000, 'shorter than our own pause');
+    assert.equal(computeDelay('rate', 1, s, 0), 1000, 'but at least a second');
+});
+
+test('retryAfterFromText: pauses written inside the error', () => {
+    const gemini = JSON.stringify({ error: { code: 429, message: 'Quota exceeded. Please retry in 34.07s.', details: [{ retryDelay: '34s' }] } });
+    assert.equal(retryAfterFromText(gemini), 34070);
+    assert.equal(retryAfterFromText('{"retryDelay": "12s"}'), 12000);
+    assert.equal(retryAfterFromText(JSON.stringify(JSON.stringify({ retryDelay: '12s' }))), 12000, 'escaped JSON inside JSON');
+    assert.equal(retryAfterFromText('Rate limit reached. Please try again in 1m20s.'), 80000);
+    assert.equal(retryAfterFromText('Please try again in 350ms.'), 350);
+    assert.equal(retryAfterFromText('Retry after 5 seconds'), 5000);
+    assert.equal(retryAfterFromText('try again in 2 minutes'), 120000);
+    assert.equal(retryAfterFromText('Please try again later.'), null);
+    assert.equal(retryAfterFromText('try again in 5 models'), null);
+    assert.equal(retryAfterFromText(''), null);
+    assert.equal(retryAfterFromText(undefined), null);
+    const t0 = Date.now();
+    retryAfterFromText('try in ' + '1 '.repeat(50000) + '9'.repeat(50000));
+    assert.ok(Date.now() - t0 < 500, 'no runaway on junk');
+});
+
+test('the pause from the error body reaches the wait', async () => {
+    const waits = [];
+    const run = async (reply, r) => {
+        const server = fakeServer([reply]);
+        const f = createRetryFetch(server.fetchFn, { getSettings: () => ({ ...base, rateDelaySec: 10 }), events: { onRetry: (job, res, wait) => { waits.push(wait); job.cancel(); } } });
+        await f(GEN, r);
+    };
+    await run(json({ error: { message: 'Too many requests. Please try again in 42s.' } }, 429), req());
+    await run(stream([sseLine({ error: { message: 'rate limit, retry in 7s', code: 429 } })]), req({ stream: true }));
+    await run(json({ error: { message: 'slow down' } }, 429, { 'retry-after': '20' }), req());
+    assert.deepEqual(waits, [42000, 7000, 20000]);
+});
+
+test('"Now": skips the rest of the pause, a late click does nothing', async () => {
+    const server = fakeServer([json({}, 503), json({}, 503), json({ choices: [{ message: { content: 'Готово, вот ответ.' }, finish_reason: 'stop' }] })]);
+    let job;
+    const f = createRetryFetch(server.fetchFn, {
+        getSettings: () => ({ ...base, delaySec: 20 }),
+        events: { onRetry: (j) => { job = j; setTimeout(() => { j.retryNow(); j.retryNow(); }, 30); } },
+    });
+    const t0 = Date.now();
+    const res = await f(GEN, req());
+    assert.equal(res.status, 200);
+    assert.equal(server.calls.length, 3);
+    assert.ok(Date.now() - t0 < 1500);
+    job.retryNow();
+    assert.equal(server.calls.length, 3);
+});
+
+test('stop after "Now" still stops the request in flight', async () => {
+    const server = fakeServer([json({}, 503), 'NEVER']);
+    const f = createRetryFetch(server.fetchFn, {
+        getSettings: () => ({ ...base, delaySec: 20 }),
+        events: { onRetry: (j) => { setTimeout(() => j.retryNow(), 20); setTimeout(() => j.cancel(), 80); } },
+    });
+    await assert.rejects(f(GEN, req()));
+    assert.equal(server.calls.length, 2);
+});
+
+test('no limit: empty replies still keep a second between tries', async () => {
+    const server = fakeServer([json({ choices: [{ message: { content: '' }, finish_reason: 'stop' }] })]);
+    let wait;
+    const f = createRetryFetch(server.fetchFn, { getSettings: () => ({ ...base, retries: 0 }), events: { onRetry: (j, r, w) => { wait = w; j.cancel(); } } });
+    await f(GEN, req());
+    assert.equal(wait, UNLIMITED_MIN_DELAY_MS);
+});
+
+test('empty stream whose connection stays open after [DONE]: retried at once', async () => {
+    const { f, calls, log } = setup([
+        stream([sseLine(delta('', 'stop')), sseLine('[DONE]'), 'HANG']),
+        stream([sseLine(delta('Ответ.', 'stop')), sseLine('[DONE]')]),
+    ], { stallTimeoutSec: 5 });
+    const t0 = Date.now();
+    const text = await readAll(await f(GEN, req({ stream: true })));
+    assert.ok(text.includes('Ответ.'));
+    assert.equal(calls.length, 2);
+    assert.ok(Date.now() - t0 < 1000);
+    assert.ok(log.some(e => e.name === 'onRetry' && e.kind === 'empty'));
+});
+
+test('a complete reply whose connection stays open is not a stall', async () => {
+    for (const steps of [
+        [sseLine(delta('Целый ответ.')), sseLine(delta('', 'stop')), sseLine('[DONE]'), 'HANG'],
+        [sseLine(delta('Целый ответ.', 'stop')) + sseLine('[DONE]'), 'HANG'],
+        [sseLine({ type: 'content_block_delta', delta: { text: 'Целый ответ.' } }), sseLine({ type: 'message_stop' }), 'HANG'],
+        [sseLine(delta('Целый ответ.', 'stop')), sseLine('[DONE]'), 'ERROR'],
+    ]) {
+        const { f, log } = setup([stream(steps)], { stallTimeoutSec: 0.3 });
+        const text = await readAll(await f(GEN, req({ stream: true })));
+        assert.ok(text.includes('Целый ответ.'));
+        assert.ok(!log.some(e => e.name === 'onCut'), JSON.stringify(steps).slice(0, 80));
+        assert.equal(log.filter(e => e.name === 'onStreamDone').length, 1);
+    }
 });

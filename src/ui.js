@@ -190,8 +190,9 @@ export function renderPanel(container, { settings, save, journal, onCutChoice, c
                 <div class="rp-tries__cell">
                     <span class="rp-label">${esc(tr('pause'))}</span>
                     ${stepper('delaySec', s.delaySec, 0, 60, 1, tr('sec'), tr('pause'))}
+                    <span class="rp-sub">${esc(tr('pauseHint'))}</span>
                 </div>
-                <div class="rp-tries__wide">${switchRow('backoff', s.backoff, tr('backoff'))}</div>
+                <div class="rp-tries__wide">${switchRow('backoff', s.backoff, tr('backoff'), tr('backoffHint'))}</div>
             </section>
 
             <section class="rp-group">
